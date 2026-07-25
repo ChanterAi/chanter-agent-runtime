@@ -168,6 +168,21 @@ describe('createAutoPosterHttpPort - durable schedule reconciliation', () => {
     missionPayloadHash: 'a'.repeat(64),
     traceId: 'trace-a',
   };
+  const productNativeIds = {
+    campaignId: 'Campaign-ID:Exact/01',
+    approvalId: 'Approval-ID:Exact/01',
+    evidenceBundleId: 'Evidence-ID:Exact/01',
+  };
+  const recoveredPost = (overrides: Record<string, unknown> = {}) => ({
+    id: 'Queue-Exact/01',
+    ...productNativeIds,
+    accountId: 'Case-A',
+    provider: 'tiktok',
+    status: 'scheduled',
+    scheduledAt: params.scheduledAt,
+    approved: false,
+    ...overrides,
+  });
 
   it('preserves exact scope and accepts one authoritative reusable result', async () => {
     const { fetchImpl, calls } = makeFetch(() => ({
@@ -181,19 +196,17 @@ describe('createAutoPosterHttpPort - durable schedule reconciliation', () => {
         approvalState: 'required',
         publishingState: 'blocked_until_human_approval',
         evidenceStatus: 'authoritative',
-        post: {
-          id: 'Queue-Exact/01',
-          accountId: 'Case-A',
-          provider: 'tiktok',
-          status: 'scheduled',
-          scheduledAt: params.scheduledAt,
-          approved: false,
-        },
+        post: recoveredPost(),
       },
     }));
     const result = await makePort(fetchImpl).reconcileSchedule!(params);
     assert.equal(result.ok, true);
     assert.equal(result.ok && result.outcome, 'unique');
+    if (result.ok) {
+      assert.equal(result.post?.campaignId, productNativeIds.campaignId);
+      assert.equal(result.post?.approvalId, productNativeIds.approvalId);
+      assert.equal(result.post?.evidenceBundleId, productNativeIds.evidenceBundleId);
+    }
     assert.equal(calls[0]!.url, 'http://localhost:3010/api/runtime/schedule/reconcile');
     assert.equal(calls[0]!.headers['x-correlation-id'], 'trace-a');
     assert.deepEqual(JSON.parse(calls[0]!.body!), {
@@ -252,7 +265,7 @@ describe('createAutoPosterHttpPort - durable schedule reconciliation', () => {
       {
         ok: true, outcome: 'unique', count: 1, unique: true, safeToReuse: true,
         approvalState: 'required', publishingState: 'blocked_until_human_approval', evidenceStatus: 'authoritative',
-        post: { id: 'queue-a', accountId: 'case-a', provider: 'tiktok', status: 'scheduled', scheduledAt: params.scheduledAt, approved: false },
+        post: recoveredPost({ accountId: 'case-a' }),
       },
     ];
     for (const payload of invalidPayloads) {
@@ -260,6 +273,30 @@ describe('createAutoPosterHttpPort - durable schedule reconciliation', () => {
       const result = await makePort(fetchImpl).reconcileSchedule!(params);
       assert.equal(result.ok, false);
       assert.equal(!result.ok && result.code, 'internal');
+    }
+  });
+
+  it('rejects recovered product-native ids that are missing, transformed, oversized, controlled, or non-string', async () => {
+    for (const field of ['campaignId', 'approvalId', 'evidenceBundleId'] as const) {
+      for (const invalidValue of [undefined, '', ' id', 'id ', 'id\nvalue', 'x'.repeat(257), 42]) {
+        const { fetchImpl } = makeFetch(() => ({
+          status: 200,
+          json: {
+            ok: true,
+            outcome: 'unique',
+            count: 1,
+            unique: true,
+            safeToReuse: true,
+            approvalState: 'required',
+            publishingState: 'blocked_until_human_approval',
+            evidenceStatus: 'authoritative',
+            post: recoveredPost({ [field]: invalidValue }),
+          },
+        }));
+        const result = await makePort(fetchImpl).reconcileSchedule!(params);
+        assert.equal(result.ok, false, `${field}:${String(invalidValue)}`);
+        assert.equal(!result.ok && result.code, 'internal');
+      }
     }
   });
 });
@@ -658,6 +695,7 @@ describe('createAutoPosterHttpPort — reachability and boundedness', () => {
       userId: 'owner',
       accountId: 'account-a',
       mediaUrl: 'https://cdn.example.com/a.mp4',
+      soundMode: 'tiktok_recommended',
       caption: 'Launch',
       hashtags: '#go',
       scheduledAt: '2099-07-11T09:00:00.000Z',
@@ -668,6 +706,7 @@ describe('createAutoPosterHttpPort — reachability and boundedness', () => {
     assert.equal(result.ok, true);
     const body = JSON.parse(calls[0]!.body!) as Record<string, unknown>;
     assert.equal(body.accountId, 'account-a');
+    assert.equal(body.soundMode, 'tiktok_recommended');
     assert.equal(body.idempotencyKey, 'idem-9');
     assert.equal(calls[0]!.headers['x-correlation-id'], 'trace-99');
     assert.equal(body.traceId, undefined, 'trace identity belongs in the correlation header, not the request body');
@@ -701,6 +740,7 @@ describe('createAutoPosterHttpPort — reachability and boundedness', () => {
 
     const body = JSON.parse(calls[0]!.body!) as Record<string, unknown>;
     assert.equal(body.workspaceId, 'workspace-a');
+    assert.equal('soundMode' in body, false, 'omission preserves the legacy AutoPoster default');
     assert.equal('planId' in body, false);
     assert.equal('entitlements' in body, false);
     assert.equal(calls[0]!.headers['x-correlation-id'], undefined, 'blank traceId must not emit a header');

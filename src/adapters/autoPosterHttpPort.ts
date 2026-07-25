@@ -1394,6 +1394,7 @@ export function createAutoPosterHttpPort(options: AutoPosterHttpPortOptions): Au
         ...(params.workspaceId ? { workspaceId: params.workspaceId } : {}),
         ...(params.provider ? { provider: params.provider } : {}),
         mediaUrl: params.mediaUrl,
+        ...(params.soundMode ? { soundMode: params.soundMode } : {}),
         caption: params.caption,
         hashtags: params.hashtags,
         ...(params.title ? { title: params.title } : {}),
@@ -1497,11 +1498,20 @@ export function createAutoPosterHttpPort(options: AutoPosterHttpPortOptions): Au
       }
       const post = result.post;
       const postId = typeof post?.id === 'string' ? post.id : '';
+      const campaignId = boundedString(post?.campaignId, 256);
+      const approvalId = boundedString(post?.approvalId, 256);
+      const evidenceBundleId = boundedString(post?.evidenceBundleId, 256);
       const scheduledAt = typeof post?.scheduledAt === 'string' ? post.scheduledAt : '';
       if (
         !post
         || !postId
         || postId !== postId.trim()
+        || !campaignId
+        || campaignId !== campaignId.trim()
+        || !approvalId
+        || approvalId !== approvalId.trim()
+        || !evidenceBundleId
+        || evidenceBundleId !== evidenceBundleId.trim()
         || post.accountId !== params.accountId
         || post.provider !== params.provider
         || post.status !== 'scheduled'
