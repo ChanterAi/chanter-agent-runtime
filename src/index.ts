@@ -229,6 +229,7 @@ export type {
   AutoPosterProviderReconciliationParams,
   AutoPosterProviderReconciliationSuccess,
   AutoPosterMediaValidationParams,
+  AutoPosterSoundMode,
   AutoPosterScheduleParams,
   AutoPosterScheduleReconciliationParams,
   AutoPosterOperationsPort,

@@ -380,6 +380,12 @@ export interface AutoPosterScheduleSuccess {
   duplicate: boolean;
   post: {
     id: string;
+    /** Exact product-native campaign identity minted by AutoPoster. */
+    campaignId: string;
+    /** Exact product-native approval identity minted by AutoPoster. */
+    approvalId: string;
+    /** Exact product-native evidence-bundle identity minted by AutoPoster. */
+    evidenceBundleId: string;
     accountId: string;
     provider?: string;
     status: string;
@@ -466,6 +472,8 @@ export interface AutoPosterMediaValidationParams {
   mediaUrl?: string;
 }
 
+export type AutoPosterSoundMode = 'keep_original' | 'mute' | 'tiktok_recommended';
+
 export interface AutoPosterScheduleParams {
   userId: string;
   workspaceId?: string;
@@ -478,6 +486,8 @@ export interface AutoPosterScheduleParams {
    */
   provider?: string;
   mediaUrl: string;
+  /** Optional canonical destination audio policy. Omission preserves legacy behavior. */
+  soundMode?: AutoPosterSoundMode;
   caption: string;
   hashtags: string;
   /** YouTube-only metadata: required title and optional description. */
@@ -735,6 +745,26 @@ function invalidScheduleResponseOutcome(
   };
 }
 
+const AUTOPOSTER_PRODUCT_NATIVE_ID_MAX_LENGTH = 256;
+const AUTOPOSTER_PRODUCT_NATIVE_ID_CONTROL_PATTERN = /[\u0000-\u001f\u007f]/;
+
+/**
+ * Product-owned identities are opaque. Accept only exact, bounded values and
+ * never trim, normalize, or otherwise transform the downstream bytes.
+ */
+function exactProductNativeId(value: unknown): string | undefined {
+  if (
+    typeof value !== 'string'
+    || value.length === 0
+    || value.length > AUTOPOSTER_PRODUCT_NATIVE_ID_MAX_LENGTH
+    || value !== value.trim()
+    || AUTOPOSTER_PRODUCT_NATIVE_ID_CONTROL_PATTERN.test(value)
+  ) {
+    return undefined;
+  }
+  return value;
+}
+
 /**
  * `scheduledAt` must be ISO-8601 with an explicit timezone (Z or ±HH:MM) so
  * normalization to UTC is deterministic regardless of the host's local zone.
@@ -901,6 +931,11 @@ export function createAutoPosterMissionAdapter(port: AutoPosterOperationsPort): 
     const scheduledAtRaw = asTrimmedString(request.input.scheduledAt);
     const caption = asTrimmedString(request.input.caption);
     const hashtags = asTrimmedString(request.input.hashtags);
+    const soundModeInput = request.input.soundMode;
+    const soundMode: AutoPosterSoundMode | undefined =
+      soundModeInput === 'keep_original' || soundModeInput === 'mute' || soundModeInput === 'tiktok_recommended'
+        ? soundModeInput
+        : undefined;
     // Optional provider selection (Part 3: YouTube). AutoPoster remains the
     // authority; this only rejects the one KNOWN-missing field early so a
     // mission gets a precise error instead of a downstream refusal.
@@ -912,6 +947,12 @@ export function createAutoPosterMissionAdapter(port: AutoPosterOperationsPort): 
     const approvedMedia = approvedMediaInput(request.input.approvedMedia);
 
     if (!mediaUrl) errors.push({ code: 'MISSING_MEDIA_URL', message: 'mediaUrl is required for scheduling.' });
+    if (soundModeInput !== undefined && soundMode === undefined) {
+      errors.push({
+        code: 'INVALID_SOUND_MODE',
+        message: 'soundMode must be exactly "keep_original", "mute", or "tiktok_recommended".',
+      });
+    }
     if (provider === 'youtube' && !title) {
       errors.push({ code: 'MISSING_YOUTUBE_TITLE', message: 'title is required when provider is youtube.' });
     }
@@ -947,6 +988,7 @@ export function createAutoPosterMissionAdapter(port: AutoPosterOperationsPort): 
       accountId,
       ...(provider ? { provider } : {}),
       mediaUrl,
+      ...(soundMode ? { soundMode } : {}),
       caption,
       hashtags,
       ...(title ? { title } : {}),
@@ -976,6 +1018,27 @@ export function createAutoPosterMissionAdapter(port: AutoPosterOperationsPort): 
       return invalidScheduleResponseOutcome(
         'AUTOPOSTER_INVALID_SCHEDULE_RESPONSE',
         'AutoPoster returned a schedule response without an exact canonical post.id.'
+      );
+    }
+    const campaignId = exactProductNativeId(post.campaignId);
+    const approvalId = exactProductNativeId(post.approvalId);
+    const evidenceBundleId = exactProductNativeId(post.evidenceBundleId);
+    if (!campaignId || !approvalId || !evidenceBundleId) {
+      return invalidScheduleResponseOutcome(
+        'AUTOPOSTER_INVALID_SCHEDULE_RESPONSE',
+        'AutoPoster returned a schedule response without exact bounded campaignId, approvalId, and evidenceBundleId identities.'
+      );
+    }
+    if (
+      graphId
+      && (
+        approvalId !== `autoposter-approval:${request.missionId}`
+        || evidenceBundleId !== `autoposter-evidence:${graphId}`
+      )
+    ) {
+      return invalidScheduleResponseOutcome(
+        'AUTOPOSTER_UNSAFE_SCHEDULE_RESPONSE',
+        'AutoPoster returned product-native approval or evidence identity that does not match the exact graph-backed mission.'
       );
     }
     if (post.approved !== false) {
@@ -1013,6 +1076,9 @@ export function createAutoPosterMissionAdapter(port: AutoPosterOperationsPort): 
         duplicate: result.duplicate,
         post: {
           id: postId,
+          campaignId,
+          approvalId,
+          evidenceBundleId,
           accountId: postAccountId,
           provider: postProvider,
           status: postStatus,
@@ -1029,8 +1095,8 @@ export function createAutoPosterMissionAdapter(port: AutoPosterOperationsPort): 
           type: 'note',
           label: result.duplicate ? 'autoposter-schedule-duplicate' : 'autoposter-schedule-created',
           detail: result.duplicate
-            ? `Existing queue item ${postId} returned for the supplied idempotency key; no duplicate was created.`
-            : `Queue item ${postId} created for account ${postAccountId}, scheduled for ${postScheduledAt}; publishing remains blocked until human approval in AutoPoster.`,
+            ? `Existing queue item ${postId} returned for campaign ${campaignId}, approval ${approvalId}, and evidence bundle ${evidenceBundleId}; no duplicate was created.`
+            : `Queue item ${postId} created for campaign ${campaignId}, approval ${approvalId}, and evidence bundle ${evidenceBundleId} on account ${postAccountId}, scheduled for ${postScheduledAt}; publishing remains blocked until human approval in AutoPoster.`,
         },
       ],
     };

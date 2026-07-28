@@ -20,6 +20,12 @@ import {
   type RuntimeMissionRequest,
 } from '../../src/missions.js';
 
+const PRODUCT_NATIVE_IDS = {
+  campaignId: 'campaign-native-1',
+  approvalId: 'approval-native-1',
+  evidenceBundleId: 'evidence-bundle-native-1',
+} as const;
+
 interface PortCallLog {
   listQueue: unknown[];
   getPostStatus: unknown[];
@@ -111,6 +117,11 @@ function makeFakePort(overrides: Partial<AutoPosterOperationsPort> = {}): {
         duplicate: false,
         post: {
           id: 'post-new',
+          ...PRODUCT_NATIVE_IDS,
+          ...(params.graphId ? {
+            approvalId: `autoposter-approval:${params.missionId}`,
+            evidenceBundleId: `autoposter-evidence:${params.graphId}`,
+          } : {}),
           accountId: params.accountId,
           provider: params.provider ?? 'tiktok',
           status: 'scheduled',
@@ -348,15 +359,68 @@ describe('autoposter.post.schedule', () => {
       traceId: string;
       idempotencyKey: string;
       requestedBy: string;
+      soundMode?: string;
     };
     assert.equal(params.scheduledAt, new Date(scheduledAt).toISOString());
     assert.equal(params.traceId, 'trace-ap-1');
     assert.equal(params.idempotencyKey, 'idem-1');
     assert.equal(params.requestedBy, 'mcp-client');
-    const output = result.output as { post: { id: string }; publishing: string; duplicate: boolean };
+    assert.equal('soundMode' in params, false, 'omission preserves legacy scheduling behavior');
+    const output = result.output as {
+      post: {
+        id: string;
+        campaignId: string;
+        approvalId: string;
+        evidenceBundleId: string;
+      };
+      publishing: string;
+      duplicate: boolean;
+    };
     assert.equal(output.post.id, 'post-new');
+    assert.equal(output.post.campaignId, PRODUCT_NATIVE_IDS.campaignId);
+    assert.equal(output.post.approvalId, PRODUCT_NATIVE_IDS.approvalId);
+    assert.equal(output.post.evidenceBundleId, PRODUCT_NATIVE_IDS.evidenceBundleId);
     assert.equal(output.duplicate, false);
     assert.equal(output.publishing, 'blocked_until_human_approval');
+    for (const id of Object.values(PRODUCT_NATIVE_IDS)) {
+      assert.equal(JSON.stringify(result.evidence).includes(id), true);
+    }
+  });
+
+  it('passes an opaque staged media reference and each canonical sound mode through unchanged', async () => {
+    const mediaUrl = 'chanter-autoposter-staged://campaign-native-1/render-01';
+    for (const soundMode of ['keep_original', 'mute', 'tiktok_recommended'] as const) {
+      const { result, calls } = await run(
+        {},
+        approvedSchedule({
+          accountId: 'account-a',
+          mediaUrl,
+          soundMode,
+          scheduledAt: futureIso(),
+        })
+      );
+      assert.equal(result.status, 'succeeded', soundMode);
+      const params = calls.schedulePost[0] as { mediaUrl: string; soundMode: string };
+      assert.equal(params.mediaUrl, mediaUrl, soundMode);
+      assert.equal(params.soundMode, soundMode, soundMode);
+    }
+  });
+
+  it('rejects non-canonical sound modes before the AutoPoster port', async () => {
+    for (const soundMode of [null, '', ' keep_original', 'keep_original ', 'KEEP_ORIGINAL', 'original', 1]) {
+      const { result, calls } = await run(
+        {},
+        approvedSchedule({
+          accountId: 'account-a',
+          mediaUrl: 'chanter-autoposter-staged://campaign-native-1/render-01',
+          soundMode,
+          scheduledAt: futureIso(),
+        })
+      );
+      assert.equal(result.status, 'validation_failed', String(soundMode));
+      assert.equal(result.errors[0]!.code, 'INVALID_SOUND_MODE', String(soundMode));
+      assert.equal(calls.schedulePost.length, 0, String(soundMode));
+    }
   });
 
   it('a YouTube mission passes provider, title, and description through to the port', async () => {
@@ -408,6 +472,11 @@ describe('autoposter.post.schedule', () => {
     assert.deepEqual(params.approvedMedia, approvedMedia);
     assert.equal(params.action, 'autoposter.post.schedule');
     assert.match(String(params.missionPayloadHash), /^[a-f0-9]{64}$/);
+    const outputPost = (result.output as {
+      post: { approvalId: string; evidenceBundleId: string };
+    }).post;
+    assert.equal(outputPost.approvalId, 'autoposter-approval:mission-ap-1');
+    assert.equal(outputPost.evidenceBundleId, 'autoposter-evidence:graph-approved-proof');
   });
 
   it('provider-proof mode rejects incomplete or open-world media identity before the port', async () => {
@@ -686,7 +755,14 @@ describe('autoposter.post.schedule', () => {
           return {
             ok: true,
             duplicate: true,
-            post: { id: 'post-existing', accountId: params.accountId, status: 'scheduled', scheduledAt: params.scheduledAt, approved: false },
+            post: {
+              id: 'post-existing',
+              ...PRODUCT_NATIVE_IDS,
+              accountId: params.accountId,
+              status: 'scheduled',
+              scheduledAt: params.scheduledAt,
+              approved: false,
+            },
           };
         },
       },
@@ -822,8 +898,13 @@ describe('autoposter.post.schedule', () => {
     assert.ok(!serialized.includes('"status":"succeeded"'));
   });
 
-  it('preserves an exact opaque downstream queue id in output and evidence', async () => {
+  it('preserves exact opaque downstream queue and product-native ids in output and evidence', async () => {
     const opaquePostId = 'Queue-ID:CaseSensitive/01~opaque';
+    const productNativeIds = {
+      campaignId: 'Campaign-ID:CaseSensitive/01~opaque',
+      approvalId: 'Approval-ID:CaseSensitive/02~opaque',
+      evidenceBundleId: 'Evidence-ID:CaseSensitive/03~opaque',
+    };
     const { result } = await run(
       {
         async schedulePost(params) {
@@ -832,6 +913,7 @@ describe('autoposter.post.schedule', () => {
             duplicate: false,
             post: {
               id: opaquePostId,
+              ...productNativeIds,
               accountId: params.accountId,
               provider: params.provider ?? 'tiktok',
               status: 'scheduled',
@@ -845,8 +927,116 @@ describe('autoposter.post.schedule', () => {
     );
 
     assert.equal(result.status, 'succeeded');
-    assert.equal((result.output as { post: { id: string } }).post.id, opaquePostId);
+    const outputPost = (result.output as {
+      post: {
+        id: string;
+        campaignId: string;
+        approvalId: string;
+        evidenceBundleId: string;
+      };
+    }).post;
+    assert.equal(outputPost.id, opaquePostId);
+    assert.equal(outputPost.campaignId, productNativeIds.campaignId);
+    assert.equal(outputPost.approvalId, productNativeIds.approvalId);
+    assert.equal(outputPost.evidenceBundleId, productNativeIds.evidenceBundleId);
     assert.equal(JSON.stringify(result.evidence).includes(opaquePostId), true);
+    for (const id of Object.values(productNativeIds)) {
+      assert.equal(JSON.stringify(result.evidence).includes(id), true);
+    }
+  });
+
+  it('rejects missing, blank, transformed, oversized, controlled, or non-string product-native ids', async () => {
+    const fields = ['campaignId', 'approvalId', 'evidenceBundleId'] as const;
+    const invalidValues: unknown[] = [
+      undefined,
+      '',
+      ' ',
+      ' native-id',
+      'native-id ',
+      'native\nid',
+      'native\u007fid',
+      'x'.repeat(257),
+      42,
+    ];
+    for (const field of fields) {
+      for (const invalidValue of invalidValues) {
+        const { result } = await run(
+          {
+            async schedulePost(params) {
+              return {
+                ok: true,
+                duplicate: false,
+                post: {
+                  id: 'post-invalid-product-id',
+                  ...PRODUCT_NATIVE_IDS,
+                  [field]: invalidValue,
+                  accountId: params.accountId,
+                  provider: params.provider ?? 'tiktok',
+                  status: 'scheduled',
+                  scheduledAt: params.scheduledAt,
+                  approved: false,
+                },
+              } as unknown as Awaited<ReturnType<AutoPosterOperationsPort['schedulePost']>>;
+            },
+          },
+          approvedSchedule({
+            accountId: 'account-a',
+            mediaUrl: 'https://cdn.example.com/a.mp4',
+            scheduledAt: futureIso(),
+          })
+        );
+
+        assert.equal(result.status, 'failed', `${field}:${String(invalidValue)}`);
+        assert.equal(result.errors[0]!.code, 'AUTOPOSTER_INVALID_SCHEDULE_RESPONSE');
+        assert.equal(result.output, null);
+        assert.equal(result.evidence!.result!.success, false);
+        assert.equal(result.evidence!.evidence.some((item) => item.label.includes('schedule-created')), false);
+      }
+    }
+  });
+
+  it('rejects product-native linkage that contradicts a graph-backed mission', async () => {
+    for (const productIdOverride of [
+      { approvalId: 'autoposter-approval:wrong-mission' },
+      { evidenceBundleId: 'autoposter-evidence:wrong-graph' },
+    ]) {
+      const { result } = await run(
+        {
+          async schedulePost(params) {
+            return {
+              ok: true,
+              duplicate: false,
+              post: {
+                id: 'post-wrong-graph-linkage',
+                campaignId: PRODUCT_NATIVE_IDS.campaignId,
+                approvalId: `autoposter-approval:${params.missionId}`,
+                evidenceBundleId: `autoposter-evidence:${params.graphId}`,
+                ...productIdOverride,
+                accountId: params.accountId,
+                provider: params.provider ?? 'tiktok',
+                status: 'scheduled',
+                scheduledAt: params.scheduledAt,
+                approved: false,
+              },
+            };
+          },
+        },
+        approvedSchedule(
+          {
+            accountId: 'account-a',
+            mediaUrl: 'https://cdn.example.com/a.mp4',
+            scheduledAt: futureIso(),
+            graphId: 'graph-canonical-1',
+          },
+          { missionId: 'mission-canonical-1' }
+        )
+      );
+
+      assert.equal(result.status, 'failed');
+      assert.equal(result.errors[0]!.code, 'AUTOPOSTER_UNSAFE_SCHEDULE_RESPONSE');
+      assert.equal(result.output, null);
+      assert.equal(result.evidence!.result!.success, false);
+    }
   });
 
   it('rejects whitespace-altered or non-string downstream queue ids without transformed evidence', async () => {
@@ -859,6 +1049,7 @@ describe('autoposter.post.schedule', () => {
               duplicate: false,
               post: {
                 id: malformedId,
+                ...PRODUCT_NATIVE_IDS,
                 accountId: params.accountId,
                 provider: params.provider ?? 'tiktok',
                 status: 'scheduled',
@@ -889,6 +1080,7 @@ describe('autoposter.post.schedule', () => {
               duplicate,
               post: {
                 id: 'post-invalid-duplicate',
+                ...PRODUCT_NATIVE_IDS,
                 accountId: params.accountId,
                 status: 'scheduled',
                 scheduledAt: params.scheduledAt,
@@ -912,6 +1104,7 @@ describe('autoposter.post.schedule', () => {
             duplicate: false,
             post: {
               id: 'post-unsafe',
+              ...PRODUCT_NATIVE_IDS,
               accountId: params.accountId,
               status: 'scheduled',
               scheduledAt: params.scheduledAt,
@@ -934,6 +1127,7 @@ describe('autoposter.post.schedule', () => {
             duplicate: false,
             post: {
               id: ' ',
+              ...PRODUCT_NATIVE_IDS,
               accountId: params.accountId,
               status: 'scheduled',
               scheduledAt: params.scheduledAt,
@@ -961,6 +1155,7 @@ describe('autoposter.post.schedule', () => {
               duplicate: false,
               post: {
                 id: 'post-mismatched',
+                ...PRODUCT_NATIVE_IDS,
                 accountId: params.accountId,
                 status: 'scheduled',
                 scheduledAt: params.scheduledAt,
@@ -989,6 +1184,7 @@ describe('autoposter.post.schedule', () => {
             duplicate: false,
             post: {
               id: 'post-wrong-provider',
+              ...PRODUCT_NATIVE_IDS,
               accountId: params.accountId,
               provider: 'tiktok',
               status: 'scheduled',
