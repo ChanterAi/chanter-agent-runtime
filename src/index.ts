@@ -187,6 +187,8 @@ export type {
   RuntimeMissionReplayBinding,
   RuntimeMissionIdempotencyRecord,
   RuntimeMissionIdempotencyStore,
+  RuntimeMissionClaimTicket,
+  RuntimeMissionClaimOutcome,
   ExecuteMissionOptions,
 } from './missions.js';
 export {
@@ -195,6 +197,18 @@ export {
   createInMemoryIdempotencyStore,
   executeMission,
 } from './missions.js';
+
+// ── Durable cross-process mission claim & replay (P0) ──
+export type {
+  DurableIdempotencyStoreOptions,
+  RuntimeDurableStateErrorCode,
+} from './durableIdempotencyStore.js';
+export {
+  createDurableIdempotencyStore,
+  RuntimeDurableStateError,
+  RUNTIME_DURABLE_STORE_SCHEMA_VERSION,
+  RUNTIME_DURABLE_DEFAULT_MAX_RECORD_BYTES,
+} from './durableIdempotencyStore.js';
 
 // ── AutoPoster mission adapter + operations port ──
 export type {

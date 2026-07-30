@@ -287,9 +287,47 @@ export interface RuntimeMissionIdempotencyRecord {
   result: RuntimeMissionResult;
 }
 
+/** Proof that this caller currently holds exclusive execution authority. */
+export interface RuntimeMissionClaimTicket {
+  missionId: string;
+  /** Unique per acquisition, so a stale ticket can never release a newer claim. */
+  claimId: string;
+  acquiredAt: string;
+}
+
+/**
+ * Result of attempting to acquire exclusive execution authority. Every variant
+ * except `claimed` means the caller must not invoke the adapter.
+ */
+export type RuntimeMissionClaimOutcome =
+  | { kind: 'claimed'; claim: RuntimeMissionClaimTicket }
+  | { kind: 'already_completed'; record: RuntimeMissionIdempotencyRecord }
+  | { kind: 'active_claim'; heldSince: string; ownerId: string | null }
+  | { kind: 'binding_mismatch'; binding: RuntimeMissionReplayBinding }
+  | { kind: 'unresolved_outcome'; reason: string }
+  | { kind: 'corrupted_state'; reason: string };
+
 export interface RuntimeMissionIdempotencyStore {
+  /**
+   * Fails closed by throwing when durable state exists but cannot be trusted
+   * (corrupted bytes, unknown schema, failed integrity check). Returning
+   * `undefined` must mean "no record", never "unreadable record".
+   */
   getByMissionId(missionId: string): RuntimeMissionIdempotencyRecord | undefined;
   set(record: RuntimeMissionIdempotencyRecord): void;
+  /**
+   * Optional durable-claim seam. A store that implements `claimExecution` gets
+   * cross-process mutual exclusion around the adapter; a store that omits it
+   * (such as `createInMemoryIdempotencyStore`) keeps the original in-process
+   * get-then-set behavior unchanged.
+   */
+  claimExecution?(binding: RuntimeMissionReplayBinding): RuntimeMissionClaimOutcome;
+  /** Durably records the completed result and retires the claim. */
+  completeExecution?(claim: RuntimeMissionClaimTicket, record: RuntimeMissionIdempotencyRecord): void;
+  /** Releases a claim whose adapter is known to have produced no side effect. */
+  releaseExecution?(claim: RuntimeMissionClaimTicket): void;
+  /** Marks an uncertain outcome unresolved so later processes fail closed. */
+  abandonExecution?(claim: RuntimeMissionClaimTicket, reason: string): void;
 }
 
 function createReplayBinding(
@@ -470,7 +508,40 @@ export async function executeMission(
     return finish({ status: 'validation_failed', errors: shapeErrors });
   }
 
-  const storedMissionRecord = options.idempotencyStore?.getByMissionId(request.missionId);
+  // A durable store throws when state exists but cannot be trusted. That must
+  // fail the mission closed as a truthful result, never execute the adapter
+  // and never escape this function as an exception.
+  const readStoredRecord = (
+    missionId: string
+  ): { ok: true; record: RuntimeMissionIdempotencyRecord | undefined } | { ok: false; error: RuntimeMissionError } => {
+    try {
+      return { ok: true, record: options.idempotencyStore?.getByMissionId(missionId) };
+    } catch (error) {
+      return {
+        ok: false,
+        error: {
+          code: 'RUNTIME_DURABLE_STATE_UNREADABLE',
+          message: `Durable mission state exists but could not be validated: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        },
+      };
+    }
+  };
+  const failClosedOnState = (error: RuntimeMissionError): RuntimeMissionResult => finish({
+    status: 'failed',
+    errors: [error],
+    idempotency: {
+      key: typeof request.idempotencyKey === 'string' && request.idempotencyKey.length > 0
+        ? request.idempotencyKey
+        : null,
+      outcome: 'mismatch',
+    },
+  });
+
+  const storedMissionRead = readStoredRecord(request.missionId);
+  if (!storedMissionRead.ok) return failClosedOnState(storedMissionRead.error);
+  const storedMissionRecord = storedMissionRead.record;
   if (storedMissionRecord) {
     const requestedKey = typeof request.idempotencyKey === 'string' ? request.idempotencyKey : '';
     const requestedProvider = typeof request.input.provider === 'string'
@@ -617,7 +688,9 @@ export async function executeMission(
     });
   };
   if (replayBinding && store) {
-    const existing = store.getByMissionId(replayBinding.missionId);
+    const existingRead = readStoredRecord(replayBinding.missionId);
+    if (!existingRead.ok) return failClosedOnState(existingRead.error);
+    const existing = existingRead.record;
     if (existing) {
       if (!replayBindingsEqual(existing.binding, replayBinding)) {
         return replayMismatch(existing);
@@ -726,11 +799,68 @@ export async function executeMission(
 
   // 8. Adapter execution — exceptions become truthful failures, never success.
   const executeAfterGates = async (): Promise<RuntimeMissionResult> => {
+    // 8a. Durable execution claim — the last gate before a side effect, and
+    // the only one that excludes *other processes*. Reached only after
+    // validation, approval, and policy have already passed, so a refused
+    // mission never consumes a claim. Stores without the seam keep their
+    // original in-process behavior.
+    let claim: RuntimeMissionClaimTicket | null = null;
+    if (replayBinding && store?.claimExecution) {
+      const claimOutcome = store.claimExecution(replayBinding);
+      switch (claimOutcome.kind) {
+        case 'claimed':
+          claim = claimOutcome.claim;
+          break;
+        case 'already_completed':
+          return replayExisting(claimOutcome.record.result, 'stored');
+        case 'binding_mismatch':
+          return replayMismatch(claimOutcome);
+        case 'active_claim':
+          return finish({
+            status: 'unavailable',
+            evidence: createEvidenceBundle(task),
+            errors: [{
+              code: 'RUNTIME_MISSION_CLAIM_ACTIVE',
+              message: `Another process has held execution authority for this mission since ${claimOutcome.heldSince}; no second execution was attempted.`,
+            }],
+            policyDecision,
+            approvalDecision,
+          });
+        case 'unresolved_outcome':
+          return finish({
+            status: 'failed',
+            evidence: createEvidenceBundle(task),
+            errors: [{
+              code: 'RUNTIME_MISSION_OUTCOME_UNRESOLVED',
+              message: `A previous execution of this mission ended without a known outcome (${claimOutcome.reason}); it will not be retried automatically.`,
+            }],
+            policyDecision,
+            approvalDecision,
+          });
+        case 'corrupted_state':
+          return finish({
+            status: 'failed',
+            evidence: createEvidenceBundle(task),
+            errors: [{
+              code: 'RUNTIME_DURABLE_STATE_UNREADABLE',
+              message: `Durable mission state exists but could not be validated: ${claimOutcome.reason}`,
+            }],
+            policyDecision,
+            approvalDecision,
+          });
+      }
+    }
+
     task = startExecution(task);
     let outcome: RuntimeMissionAdapterOutcome;
+    // An adapter that returns `ok: false` reported a truthful, known outcome.
+    // An adapter that *throws* did not: the side effect may or may not have
+    // landed, so that claim must never be released for automatic retry.
+    let adapterOutcomeUnknown = false;
     try {
       outcome = await adapter.execute(request, spec);
     } catch (error) {
+      adapterOutcomeUnknown = true;
       outcome = {
         ok: false,
         status: 'failed',
@@ -802,7 +932,7 @@ export async function executeMission(
         ? outcome.status
         : 'failed';
 
-    const result = finish({
+    const draft: ResultDraft = {
       status,
       output: outcome.output ?? null,
       evidence: createEvidenceBundle(task),
@@ -813,13 +943,50 @@ export async function executeMission(
       idempotency: idempotencyKey
         ? { key: idempotencyKey, outcome: status === 'duplicate' ? 'duplicate' : 'first_execution' }
         : { key: null, outcome: 'not_applicable' },
-    });
+    };
+    let result = finish(draft);
 
     // 10. Only successful/duplicate downstream outcomes consume the Runtime
     // idempotency key. A refusal or unavailable dependency has no accepted side
     // effect to replay, and must remain retryable under corrected server truth.
     if (replayBinding && store && outcome.ok) {
-      store.set({ binding: replayBinding, result });
+      try {
+        if (claim && store.completeExecution) {
+          store.completeExecution(claim, { binding: replayBinding, result });
+        } else {
+          store.set({ binding: replayBinding, result });
+        }
+      } catch (error) {
+        // The side effect already landed, so the mission still succeeded. What
+        // failed is our ability to prove it later — leave the claim unresolved
+        // so no other process re-executes, and say so in the result.
+        const reason = error instanceof Error ? error.message : String(error);
+        if (claim && store.abandonExecution) {
+          try {
+            store.abandonExecution(claim, `Durable completion record could not be persisted: ${reason}`);
+          } catch {
+            // Best effort: the claim file already blocks re-execution.
+          }
+        }
+        result = finish({
+          ...draft,
+          warnings: [
+            ...(draft.warnings ?? []),
+            `The action completed downstream but its durable completion record could not be persisted (${reason}); this mission is now fail-closed and will not be retried automatically.`,
+          ],
+        });
+      }
+    } else if (claim && store) {
+      if (adapterOutcomeUnknown) {
+        store.abandonExecution?.(
+          claim,
+          'The adapter threw before reporting an outcome, so the external side effect is unknown.'
+        );
+      } else {
+        // The adapter reported a known failure with no accepted side effect,
+        // so the mission identity stays available for a corrected retry.
+        store.releaseExecution?.(claim);
+      }
     }
     options.failureInjector?.('after_runtime_result_persistence', request, result);
     return result;
