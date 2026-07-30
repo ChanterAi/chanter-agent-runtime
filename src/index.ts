@@ -210,6 +210,39 @@ export {
   RUNTIME_DURABLE_DEFAULT_MAX_RECORD_BYTES,
 } from './durableIdempotencyStore.js';
 
+// ── Durable Agent Run Ledger for mission execution (P0) ──
+export type {
+  RuntimeMissionRunEventType,
+  RuntimeMissionRunState,
+  RuntimeMissionRunScope,
+  RuntimeMissionRunClaimRef,
+  RuntimeMissionRunDetail,
+  RuntimeMissionRunResultRef,
+  RuntimeMissionRunEvent,
+  RuntimeMissionRun,
+  RuntimeMissionRunTransition,
+  RuntimeMissionRunBegin,
+  RuntimeMissionRunHandle,
+  RuntimeMissionRunLedger,
+} from './missionRunLedger.js';
+export {
+  createMissionRunIdempotencyKeyHash,
+  runStateForMissionRunEvent,
+  isTerminalMissionRunEvent,
+  checkMissionRunTransition,
+} from './missionRunLedger.js';
+export type {
+  DurableMissionRunLedgerOptions,
+  RuntimeMissionRunLedgerErrorCode,
+} from './durableMissionRunLedger.js';
+export {
+  createDurableMissionRunLedger,
+  RuntimeMissionRunLedgerError,
+  RUNTIME_MISSION_RUN_LEDGER_SCHEMA_VERSION,
+  RUNTIME_MISSION_RUN_LEDGER_DEFAULT_MAX_EVENT_BYTES,
+  RUNTIME_MISSION_RUN_LEDGER_MAX_EVENTS,
+} from './durableMissionRunLedger.js';
+
 // ── AutoPoster mission adapter + operations port ──
 export type {
   AutoPosterPortErrorCode,

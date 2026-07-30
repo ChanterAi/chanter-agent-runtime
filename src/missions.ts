@@ -39,6 +39,14 @@ import {
 import { evaluateRuntimeActionPolicy, type RuntimeActionDecision, type RuntimeActionType } from './policy.js';
 import { createEvidenceBundle, type RuntimeEvidenceBundle } from './evidence.js';
 import { redactJsonValue, redactText } from './redaction.js';
+import {
+  createMissionRunIdempotencyKeyHash,
+  type RuntimeMissionRunClaimRef,
+  type RuntimeMissionRunHandle,
+  type RuntimeMissionRunLedger,
+  type RuntimeMissionRunScope,
+  type RuntimeMissionRunTransition,
+} from './missionRunLedger.js';
 
 // ---------------------------------------------------------------------------
 // Mission request contract
@@ -404,6 +412,12 @@ export function createInMemoryIdempotencyStore(): RuntimeMissionIdempotencyStore
 export interface ExecuteMissionOptions {
   registry: RuntimeMissionAdapterRegistry;
   idempotencyStore?: RuntimeMissionIdempotencyStore;
+  /**
+   * Optional durable Agent Run Ledger. It records what happened and never
+   * authorizes anything: execution authority stays with the idempotency
+   * claim. Omitting it leaves runtime behavior exactly as it was.
+   */
+  runLedger?: RuntimeMissionRunLedger;
   failureInjector?: (
     boundary:
       | 'after_runtime_receives_queue_id_before_result_persistence'
@@ -476,6 +490,12 @@ export async function executeMission(
     approvedBy: request.approval?.approvedBy?.trim() || null,
   };
 
+  /**
+   * Ledger write failures that must not fail the mission closed still have to
+   * be visible, so they are surfaced on every result `finish` produces.
+   */
+  const ledgerWarnings: string[] = [];
+
   const finish = (draft: ResultDraft): RuntimeMissionResult => {
     const completedAt = new Date().toISOString();
     return {
@@ -486,7 +506,7 @@ export async function executeMission(
       status: draft.status,
       output: draft.output === undefined ? null : redactJsonValue(draft.output as JsonValue),
       evidence: draft.evidence ?? null,
-      warnings: (draft.warnings ?? []).map(redactText),
+      warnings: [...(draft.warnings ?? []), ...ledgerWarnings].map(redactText),
       errors: redactErrors(draft.errors),
       policyDecision: draft.policyDecision ?? null,
       approvalDecision: draft.approvalDecision ?? approvalDecisionDefault,
@@ -506,6 +526,69 @@ export async function executeMission(
   const shapeErrors = validateRequestShape(request);
   if (shapeErrors.length > 0) {
     return finish({ status: 'validation_failed', errors: shapeErrors });
+  }
+
+  // 1b. Agent run ledger — the run opens here, the first point at which the
+  // envelope is guaranteed to carry a usable mission identity. A request that
+  // fails shape validation has no identity to record a run under, and by
+  // definition executed nothing.
+  let run: RuntimeMissionRunHandle | null = null;
+  const recordLedger = (transition: RuntimeMissionRunTransition): boolean => {
+    const handle = run;
+    if (!handle) return true;
+    try {
+      handle.record(transition);
+      return true;
+    } catch (error) {
+      ledgerWarnings.push(
+        `The agent run ledger could not record "${transition.type}" for run ${handle.runId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+      return false;
+    }
+  };
+  /** The run that actually executed this mission, for truthful replay evidence. */
+  const executionRunId = (): string | null => {
+    if (!options.runLedger) return null;
+    try {
+      return options.runLedger.findExecutionRun(request.missionId)?.runId ?? null;
+    } catch (error) {
+      ledgerWarnings.push(
+        `The agent run ledger could not resolve the original execution run: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      );
+      return null;
+    }
+  };
+  if (options.runLedger) {
+    const runScope: RuntimeMissionRunScope = {
+      product: request.product,
+      action: request.action,
+      traceId,
+      actorId: request.actor.id,
+      tenantUserId: request.tenant.userId,
+      workspaceId: request.tenant.workspaceId ?? null,
+      accountId: request.tenant.accountId ?? null,
+      provider: typeof request.input.provider === 'string' ? request.input.provider : null,
+    };
+    try {
+      run = options.runLedger.beginRun({ missionId: request.missionId, scope: runScope });
+    } catch (error) {
+      // Fail closed. Continuing would let a side effect happen that could never
+      // be attributed to a run, which is exactly the unauditable case this
+      // slice exists to prevent. Nothing has been claimed or executed yet.
+      return finish({
+        status: 'failed',
+        errors: [{
+          code: 'RUNTIME_RUN_LEDGER_UNAVAILABLE',
+          message: `The agent run ledger could not open a run for this mission, so it was not executed: ${
+            error instanceof Error ? error.message : String(error)
+          }`,
+        }],
+      });
+    }
   }
 
   // A durable store throws when state exists but cannot be trusted. That must
@@ -528,7 +611,20 @@ export async function executeMission(
       };
     }
   };
-  const failClosedOnState = (error: RuntimeMissionError): RuntimeMissionResult => finish({
+  /**
+   * Every refusal that happens before execution authority is taken. It is
+   * recorded as `refused`, which by construction can never be mistaken for an
+   * acquired claim, and a failure to record it cannot make anything execute.
+   */
+  const refuse = (draft: ResultDraft): RuntimeMissionResult => {
+    const reason = draft.errors?.[0];
+    recordLedger({
+      type: 'refused',
+      detail: reason ? { code: reason.code, message: reason.message } : null,
+    });
+    return finish(draft);
+  };
+  const failClosedOnState = (error: RuntimeMissionError): RuntimeMissionResult => refuse({
     status: 'failed',
     errors: [error],
     idempotency: {
@@ -559,7 +655,7 @@ export async function executeMission(
           ? 'RUNTIME_PAYLOAD_MISMATCH'
           : null;
     if (code) {
-      return finish({
+      return refuse({
         status: 'validation_failed',
         output: null,
         evidence: null,
@@ -583,7 +679,7 @@ export async function executeMission(
   // 2. Adapter + action resolution — unknown products/actions fail clearly.
   const adapter = options.registry.getAdapter(request.product);
   if (!adapter) {
-    return finish({
+    return refuse({
       status: 'denied',
       errors: [
         {
@@ -595,7 +691,7 @@ export async function executeMission(
   }
   const spec = adapter.actions.find((candidate) => candidate.action === request.action);
   if (!spec) {
-    return finish({
+    return refuse({
       status: 'denied',
       errors: [
         {
@@ -614,7 +710,7 @@ export async function executeMission(
       ? request.idempotencyKey
       : null;
   if (spec.requiresIdempotencyKey && !idempotencyKey) {
-    return finish({
+    return refuse({
       status: 'validation_failed',
       errors: [
         {
@@ -632,7 +728,7 @@ export async function executeMission(
   // account/provider/workspace request must never inherit a prior success.
   const idempotencyScopeErrors = spec.validateIdempotencyScope?.(request) ?? [];
   if (idempotencyScopeErrors.length > 0) {
-    return finish({ status: 'validation_failed', errors: idempotencyScopeErrors });
+    return refuse({ status: 'validation_failed', errors: idempotencyScopeErrors });
   }
 
   const store = options.idempotencyStore;
@@ -647,7 +743,7 @@ export async function executeMission(
       : existing.binding.payloadHash !== replayBinding?.payloadHash
         ? 'RUNTIME_PAYLOAD_MISMATCH'
         : 'RUNTIME_REPLAY_SCOPE_MISMATCH';
-    return finish({
+    return refuse({
       status: 'validation_failed',
       output: null,
       evidence: null,
@@ -674,6 +770,13 @@ export async function executeMission(
     const replayMessage = source === 'concurrent'
       ? `Idempotency key is already executing in mission ${existing.missionId}; this request shared its result and performed no second execution.`
       : `Idempotency key was already executed by mission ${existing.missionId} (status: ${existing.status}); no second execution was performed.`;
+    // A replay is a real run, but never an execution run: it points at the run
+    // that actually performed the side effect instead of repeating it.
+    recordLedger({
+      type: 'replayed',
+      replayedFromRunId: executionRunId(),
+      detail: { code: 'RUNTIME_MISSION_REPLAYED', message: replayMessage },
+    });
     return finish({
       // A coalesced failure remains a failure. It is never converted into a
       // non-error duplicate, and no automatic retry is attempted.
@@ -712,7 +815,7 @@ export async function executeMission(
     && idempotencyKey
     && idempotencyKey !== idempotencyKey.trim()
   ) {
-    return finish({
+    return refuse({
       status: 'validation_failed',
       errors: [{
         code: 'IDEMPOTENCY_KEY_NON_CANONICAL',
@@ -762,7 +865,7 @@ export async function executeMission(
     if (request.approval?.approved === true && approvalDecision.approvedBy) {
       task = approveTask(task, approvalDecision.approvedBy, request.approval.note);
     } else {
-      return finish({
+      return refuse({
         status: 'approval_required',
         evidence: createEvidenceBundle(task),
         errors: [
@@ -783,7 +886,7 @@ export async function executeMission(
     reason: request.policyContext?.reason ?? `Mission ${request.missionId} requested by ${request.actor.id}.`,
   });
   if (!policyDecision.allowed) {
-    return finish({
+    return refuse({
       status: policyDecision.approvalRequired ? 'approval_required' : 'denied',
       evidence: createEvidenceBundle(task),
       errors: [
@@ -805,17 +908,64 @@ export async function executeMission(
     // mission never consumes a claim. Stores without the seam keep their
     // original in-process behavior.
     let claim: RuntimeMissionClaimTicket | null = null;
+    // Safe reference to the replay binding: the caller's raw key is replaced by
+    // a domain-separated digest so run evidence can never leak it.
+    let claimRef: RuntimeMissionRunClaimRef | null = replayBinding
+      ? {
+        idempotencyKeyHash: createMissionRunIdempotencyKeyHash(replayBinding.idempotencyKey),
+        payloadHash: replayBinding.payloadHash,
+        downstreamOperationType: replayBinding.downstreamOperationType,
+        claimId: null,
+      }
+      : null;
+    /**
+     * A ledger write that fails *before* the adapter is invoked must stop the
+     * mission: continuing would produce a side effect no run could account for.
+     * Nothing has executed yet, so surrendering the claim is safe and keeps the
+     * mission identity available for a corrected retry.
+     */
+    const abortUnauditable = (stage: string): RuntimeMissionResult => {
+      if (claim && store) store.releaseExecution?.(claim);
+      // Best effort: if the ledger is writable enough to accept this, the run
+      // terminates truthfully as never-executed. If it is not, the run stays
+      // nonterminal, which is the fail-closed reading and is never repaired here.
+      return refuse({
+        status: 'failed',
+        evidence: createEvidenceBundle(task),
+        errors: [{
+          code: 'RUNTIME_RUN_LEDGER_UNAVAILABLE',
+          message: `The agent run ledger could not record "${stage}", so the adapter was not invoked.`,
+        }],
+        policyDecision,
+        approvalDecision,
+      });
+    };
+
     if (replayBinding && store?.claimExecution) {
       const claimOutcome = store.claimExecution(replayBinding);
       switch (claimOutcome.kind) {
         case 'claimed':
           claim = claimOutcome.claim;
+          if (claimRef) claimRef = { ...claimRef, claimId: claim.claimId };
+          if (!recordLedger({ type: 'claim_acquired', claim: claimRef })) {
+            return abortUnauditable('claim_acquired');
+          }
           break;
         case 'already_completed':
           return replayExisting(claimOutcome.record.result, 'stored');
         case 'binding_mismatch':
           return replayMismatch(claimOutcome);
         case 'active_claim':
+          // Another process owns execution authority. This run observed that
+          // truthfully and never became a second execution.
+          recordLedger({
+            type: 'claim_blocked',
+            claim: claimRef,
+            detail: {
+              code: 'RUNTIME_MISSION_CLAIM_ACTIVE',
+              message: `Execution authority has been held since ${claimOutcome.heldSince}.`,
+            },
+          });
           return finish({
             status: 'unavailable',
             evidence: createEvidenceBundle(task),
@@ -827,7 +977,9 @@ export async function executeMission(
             approvalDecision,
           });
         case 'unresolved_outcome':
-          return finish({
+          // The *previous* run is the unresolved one. This run never gained
+          // authority, so it is a refusal, not a second unresolved execution.
+          return refuse({
             status: 'failed',
             evidence: createEvidenceBundle(task),
             errors: [{
@@ -838,7 +990,7 @@ export async function executeMission(
             approvalDecision,
           });
         case 'corrupted_state':
-          return finish({
+          return refuse({
             status: 'failed',
             evidence: createEvidenceBundle(task),
             errors: [{
@@ -849,6 +1001,12 @@ export async function executeMission(
             approvalDecision,
           });
       }
+    }
+
+    // Durably recorded *before* the adapter can produce a side effect, so a
+    // process killed mid-adapter still leaves a discoverable nonterminal run.
+    if (!recordLedger({ type: 'adapter_started', claim: claimRef })) {
+      return abortUnauditable('adapter_started');
     }
 
     task = startExecution(task);
@@ -872,6 +1030,27 @@ export async function executeMission(
         ],
       };
     }
+
+    // The adapter has now run. From here on a ledger failure is recorded as a
+    // warning and never converted into a retry: the side effect, if any,
+    // already happened.
+    const adapterFailure = outcome.errors?.[0];
+    recordLedger(adapterOutcomeUnknown
+      ? {
+        type: 'adapter_threw',
+        claim: claimRef,
+        detail: {
+          code: adapterFailure?.code ?? 'ADAPTER_EXCEPTION',
+          message: adapterFailure?.message ?? 'The adapter threw before reporting an outcome.',
+        },
+      }
+      : {
+        type: 'adapter_returned',
+        claim: claimRef,
+        detail: outcome.ok || !adapterFailure
+          ? null
+          : { code: adapterFailure.code, message: adapterFailure.message },
+      });
 
     const downstreamOutput = outcome.output !== null && typeof outcome.output === 'object'
       && !Array.isArray(outcome.output)
@@ -944,7 +1123,9 @@ export async function executeMission(
         ? { key: idempotencyKey, outcome: status === 'duplicate' ? 'duplicate' : 'first_execution' }
         : { key: null, outcome: 'not_applicable' },
     };
+    let effectiveDraft = draft;
     let result = finish(draft);
+    let outcomeUnresolved = adapterOutcomeUnknown;
 
     // 10. Only successful/duplicate downstream outcomes consume the Runtime
     // idempotency key. A refusal or unavailable dependency has no accepted side
@@ -956,6 +1137,9 @@ export async function executeMission(
         } else {
           store.set({ binding: replayBinding, result });
         }
+        // The durable mission result is committed. Only now may this run
+        // become terminally successful.
+        recordLedger({ type: 'result_persisted', claim: claimRef });
       } catch (error) {
         // The side effect already landed, so the mission still succeeded. What
         // failed is our ability to prove it later — leave the claim unresolved
@@ -968,13 +1152,20 @@ export async function executeMission(
             // Best effort: the claim file already blocks re-execution.
           }
         }
-        result = finish({
+        recordLedger({
+          type: 'persistence_failed',
+          claim: claimRef,
+          detail: { code: 'RUNTIME_DURABLE_RESULT_NOT_PERSISTED', message: reason },
+        });
+        outcomeUnresolved = true;
+        effectiveDraft = {
           ...draft,
           warnings: [
             ...(draft.warnings ?? []),
             `The action completed downstream but its durable completion record could not be persisted (${reason}); this mission is now fail-closed and will not be retried automatically.`,
           ],
-        });
+        };
+        result = finish(effectiveDraft);
       }
     } else if (claim && store) {
       if (adapterOutcomeUnknown) {
@@ -988,6 +1179,43 @@ export async function executeMission(
         store.releaseExecution?.(claim);
       }
     }
+
+    // 11. Terminal run transition. Success is terminal only once the durable
+    // mission result exists; an unknown outcome stays unresolved and is never
+    // reinterpreted as either success or a retryable failure.
+    const warningsBefore = ledgerWarnings.length;
+    const resultRef = {
+      status: result.status,
+      completedAt: result.completedAt,
+      durationMs: result.durationMs,
+    };
+    if (outcomeUnresolved) {
+      recordLedger({
+        type: 'unresolved',
+        claim: claimRef,
+        detail: {
+          code: 'RUNTIME_MISSION_OUTCOME_UNRESOLVED',
+          message: adapterOutcomeUnknown
+            ? 'The adapter threw before reporting an outcome, so the external side effect is unknown.'
+            : 'The action completed downstream but its durable completion record could not be persisted.',
+        },
+      });
+    } else if (outcome.ok) {
+      recordLedger({ type: 'completed', claim: claimRef, result: resultRef });
+    } else {
+      recordLedger({
+        type: 'failed_known',
+        claim: claimRef,
+        result: resultRef,
+        detail: adapterFailure
+          ? { code: adapterFailure.code, message: adapterFailure.message }
+          : null,
+      });
+    }
+    // A failure to record the terminal transition never re-executes anything;
+    // it only has to reach the caller, so the result is rebuilt to carry it.
+    if (ledgerWarnings.length !== warningsBefore) result = finish(effectiveDraft);
+
     options.failureInjector?.('after_runtime_result_persistence', request, result);
     return result;
   };
