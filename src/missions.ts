@@ -315,6 +315,48 @@ export type RuntimeMissionClaimOutcome =
   | { kind: 'unresolved_outcome'; reason: string }
   | { kind: 'corrupted_state'; reason: string };
 
+/** Exact durable claim state. Reconciliation reads it; execution never does. */
+export interface RuntimeMissionDurableClaimView {
+  claimId: string;
+  state: 'active' | 'unresolved';
+  ownerId: string | null;
+  acquiredAt: string;
+  /** Why the claim became unresolved, when it did. */
+  reason: string | null;
+  binding: RuntimeMissionReplayBinding;
+}
+
+export interface RuntimeMissionDurableCompletedView {
+  completedAt: string;
+  binding: RuntimeMissionReplayBinding;
+  result: RuntimeMissionResult;
+}
+
+/** Everything durable authority knows about one mission, in one read. */
+export interface RuntimeMissionDurableStateView {
+  missionId: string;
+  completed: RuntimeMissionDurableCompletedView | null;
+  claim: RuntimeMissionDurableClaimView | null;
+}
+
+/** The exact claim identity a reconciler observed, for compare-and-set. */
+export interface RuntimeMissionClaimExpectation {
+  missionId: string;
+  claimId: string;
+  state: 'active' | 'unresolved';
+}
+
+export type RuntimeMissionClaimCasOutcome =
+  | { kind: 'applied' }
+  /** Already retired. Idempotent success, not a conflict. */
+  | { kind: 'already_absent' }
+  | { kind: 'conflict'; reason: string };
+
+export type RuntimeMissionResultCommitOutcome =
+  | { kind: 'committed' }
+  /** A completed record already existed. The caller must verify it is the same. */
+  | { kind: 'already_present' };
+
 export interface RuntimeMissionIdempotencyStore {
   /**
    * Fails closed by throwing when durable state exists but cannot be trusted
@@ -336,6 +378,32 @@ export interface RuntimeMissionIdempotencyStore {
   releaseExecution?(claim: RuntimeMissionClaimTicket): void;
   /** Marks an uncertain outcome unresolved so later processes fail closed. */
   abandonExecution?(claim: RuntimeMissionClaimTicket, reason: string): void;
+
+  // -- Reconciliation seam. Never used by executeMission. --------------------
+
+  /**
+   * Exact durable authority state, claim included. Fails closed by throwing
+   * when state exists but cannot be trusted, exactly like `getByMissionId`.
+   */
+  inspectDurableState?(missionId: string): RuntimeMissionDurableStateView;
+  /**
+   * Persists an authoritative completed result *without* touching the claim,
+   * so a reconciler can commit the result first and only then retire the exact
+   * claim it observed. `set` cannot serve here: it retires whatever claim it
+   * finds, which is not a compare-and-set.
+   *
+   * Publication is exclusive: an existing completed record is never replaced,
+   * and `already_present` is reported instead. Reconciliation therefore cannot
+   * overwrite a result the executing owner legitimately committed, and two
+   * concurrent reconcilers cannot race each other's writes.
+   */
+  persistReconciledResult?(record: RuntimeMissionIdempotencyRecord): RuntimeMissionResultCommitOutcome;
+  /**
+   * Retires the exact expected claim. A claim whose identity or state changed
+   * since it was observed is never retired, so a stale reconciliation decision
+   * cannot retire newer state.
+   */
+  retireClaim?(expected: RuntimeMissionClaimExpectation): RuntimeMissionClaimCasOutcome;
 }
 
 function createReplayBinding(

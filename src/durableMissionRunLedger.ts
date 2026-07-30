@@ -353,6 +353,8 @@ const EVENT_TYPES: ReadonlySet<string> = new Set<RuntimeMissionRunEventType>([
   'received', 'refused', 'replayed', 'claim_blocked', 'claim_acquired', 'adapter_started',
   'adapter_returned', 'adapter_threw', 'result_persisted', 'persistence_failed', 'completed',
   'failed_known', 'unresolved',
+  'reconciliation_started', 'reconciliation_completed', 'reconciliation_released',
+  'projection_repaired',
 ]);
 
 function malformed(message: string): never {
@@ -562,6 +564,7 @@ export function createDurableMissionRunLedger(
         : null,
       result: transition.result ?? null,
       replayedFromRunId: transition.replayedFromRunId ?? null,
+      reconciliation: transition.reconciliation ?? null,
     };
     const serialized = JSON.stringify({ ...signed, digest: digestOf(signed) });
     if (Buffer.byteLength(serialized, 'utf8') > maxEventBytes) {
@@ -585,6 +588,38 @@ export function createDurableMissionRunLedger(
       throw error;
     }
     return { eventPath, stagedPath };
+  }
+
+  /**
+   * The append-only writer. `history` is seeded either empty (a new run) or
+   * from disk (a reopened run); the exclusive publish is what guarantees no
+   * second writer can slip an event in behind it either way.
+   */
+  function createHandle(
+    runId: string,
+    missionId: string,
+    scope: RuntimeMissionRunScope,
+    history: RuntimeMissionRunEventType[]
+  ): RuntimeMissionRunHandle {
+    return {
+      runId,
+      record(transition: RuntimeMissionRunTransition): void {
+        const reason = checkMissionRunTransition(history, transition.type);
+        if (reason) {
+          throw new RuntimeMissionRunLedgerError('RUNTIME_RUN_LEDGER_INVALID_TRANSITION', reason);
+        }
+        const sequence = history.length + 1;
+        if (sequence > RUNTIME_MISSION_RUN_LEDGER_MAX_EVENTS) {
+          throw new RuntimeMissionRunLedgerError(
+            'RUNTIME_RUN_LEDGER_RUN_LIMIT_EXCEEDED',
+            `Run ${runId} reached the ${RUNTIME_MISSION_RUN_LEDGER_MAX_EVENTS} event bound.`
+          );
+        }
+        const published = publishEvent(runId, missionId, sequence, scope, transition);
+        removeQuietly(published.stagedPath);
+        history.push(transition.type);
+      },
+    };
   }
 
   return {
@@ -615,25 +650,23 @@ export function createDurableMissionRunLedger(
         removeQuietly(stagedPath);
       }
 
-      return {
+      return createHandle(runId, missionId, scope, history);
+    },
+
+    appendToRun(runId: string): RuntimeMissionRunHandle {
+      const existing = readRun(requireIdentity(runId, 'runId'));
+      if (!existing) {
+        throw new RuntimeMissionRunLedgerError(
+          'RUNTIME_RUN_LEDGER_INVALID_IDENTITY',
+          `Run ${runId} does not exist, so there is no history to append to.`
+        );
+      }
+      return createHandle(
         runId,
-        record(transition: RuntimeMissionRunTransition): void {
-          const reason = checkMissionRunTransition(history, transition.type);
-          if (reason) {
-            throw new RuntimeMissionRunLedgerError('RUNTIME_RUN_LEDGER_INVALID_TRANSITION', reason);
-          }
-          const sequence = history.length + 1;
-          if (sequence > RUNTIME_MISSION_RUN_LEDGER_MAX_EVENTS) {
-            throw new RuntimeMissionRunLedgerError(
-              'RUNTIME_RUN_LEDGER_RUN_LIMIT_EXCEEDED',
-              `Run ${runId} reached the ${RUNTIME_MISSION_RUN_LEDGER_MAX_EVENTS} event bound.`
-            );
-          }
-          const published = publishEvent(runId, missionId, sequence, scope, transition);
-          removeQuietly(published.stagedPath);
-          history.push(transition.type);
-        },
-      };
+        existing.missionId,
+        existing.scope,
+        existing.events.map((event) => event.type)
+      );
     },
 
     getRun(runId: string): RuntimeMissionRun | undefined {
@@ -642,6 +675,22 @@ export function createDurableMissionRunLedger(
 
     listRunsByMission(missionId: string): RuntimeMissionRun[] {
       return listRuns(missionId);
+    },
+
+    listMissionIds(): string[] {
+      const missionIds = new Set<string>();
+      for (const missionDir of listDirectory(indexDir).sort()) {
+        const dir = containedPath(indexDir, missionDir);
+        // Every index entry is a hard link to a run's first event, so reading
+        // one recovers the exact mission id without a separate index schema.
+        for (const name of listDirectory(dir).filter((entry) => entry.endsWith('.json')).sort()) {
+          const raw = readStateFile(containedPath(dir, name), maxEventBytes);
+          if (raw === undefined) continue;
+          missionIds.add(decodeEvent(raw).missionId);
+          break;
+        }
+      }
+      return [...missionIds].sort();
     },
 
     findExecutionRun(missionId: string): RuntimeMissionRun | undefined {

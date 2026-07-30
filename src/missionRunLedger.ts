@@ -74,7 +74,13 @@ export type RuntimeMissionRunEventType =
   | 'persistence_failed'
   | 'completed'
   | 'failed_known'
-  | 'unresolved';
+  | 'unresolved'
+  // -- Reconciliation (P0). Appended by an explicit authorized decision, never
+  // by mission execution, and never by elapsed time. --
+  | 'reconciliation_started'
+  | 'reconciliation_completed'
+  | 'reconciliation_released'
+  | 'projection_repaired';
 
 /**
  * Coarse head state derived from a run's last event. The event history keeps
@@ -87,6 +93,7 @@ export type RuntimeMissionRunState =
   | 'blocked'
   | 'claimed'
   | 'executing'
+  | 'reconciling'
   | 'completed'
   | 'failed'
   | 'unresolved';
@@ -129,6 +136,17 @@ export interface RuntimeMissionRunResultRef {
   durationMs: number;
 }
 
+/**
+ * Points at the immutable reconciliation record that authorized this
+ * transition. The record, not this projection, is the audit evidence.
+ */
+export interface RuntimeMissionRunReconciliationRef {
+  resolutionId: string;
+  decision: 'confirm_completed' | 'confirm_not_executed' | 'repair_projection';
+  actorId: string;
+  reasonCode: string;
+}
+
 /** One durably published, ordered lifecycle transition. */
 export interface RuntimeMissionRunEvent {
   runId: string;
@@ -146,6 +164,12 @@ export interface RuntimeMissionRunEvent {
   result: RuntimeMissionRunResultRef | null;
   /** Set on 'replayed': the execution run whose result was returned instead. */
   replayedFromRunId: string | null;
+  /**
+   * Set on reconciliation transitions. Absent (rather than null) on events
+   * written before reconciliation existed; those digests stay valid because the
+   * digest covers exactly the fields the writer stored.
+   */
+  reconciliation?: RuntimeMissionRunReconciliationRef | null;
 }
 
 /** Reconstructed run: stable identity, derived head state, ordered history. */
@@ -169,6 +193,7 @@ export interface RuntimeMissionRunTransition {
   detail?: RuntimeMissionRunDetail | null;
   result?: RuntimeMissionRunResultRef | null;
   replayedFromRunId?: string | null;
+  reconciliation?: RuntimeMissionRunReconciliationRef | null;
 }
 
 /** Identity supplied when a run is opened. `runId` is assigned by the ledger. */
@@ -192,11 +217,23 @@ export interface RuntimeMissionRunLedger {
   /** Opens a run and durably records its `received` transition. */
   beginRun(input: RuntimeMissionRunBegin): RuntimeMissionRunHandle;
   /**
+   * Reopens an existing run to append further transitions, seeding its history
+   * from disk. Reconciliation is the only caller: mission execution always owns
+   * a fresh handle. Throws when the run is missing or cannot be trusted.
+   */
+  appendToRun(runId: string): RuntimeMissionRunHandle;
+  /**
    * Fails closed by throwing when run state exists but cannot be trusted.
    * Returning `undefined` must mean "no such run", never "unreadable run".
    */
   getRun(runId: string): RuntimeMissionRun | undefined;
   listRunsByMission(missionId: string): RuntimeMissionRun[];
+  /**
+   * Every mission that has at least one run, in deterministic order. This is
+   * how reconciliation discovers candidates: a mission that reached durable
+   * authority always recorded a run first.
+   */
+  listMissionIds(): string[];
   /**
    * The single run that acquired execution authority and never gave it back.
    *
@@ -226,8 +263,18 @@ const STATE_BY_EVENT: Readonly<Record<RuntimeMissionRunEventType, RuntimeMission
   completed: 'completed',
   failed_known: 'failed',
   unresolved: 'unresolved',
+  reconciliation_started: 'reconciling',
+  reconciliation_completed: 'reconciling',
+  reconciliation_released: 'reconciling',
+  projection_repaired: 'reconciling',
 };
 
+/**
+ * Terminal for *execution* purposes. `unresolved` stays terminal — no execution
+ * follows it — but it is the one state an explicit reconciliation decision may
+ * append to, because "unresolved" is precisely the state that means "this needs
+ * a decision". That single exception lives in the transition table below.
+ */
 const TERMINAL_EVENTS: ReadonlySet<RuntimeMissionRunEventType> = new Set([
   'refused',
   'replayed',
@@ -257,18 +304,30 @@ const ALLOWED_EVENT_TRANSITIONS: Readonly<
   // the claim rather than produce a side effect it could not account for. There
   // is deliberately no such edge out of `adapter_started` — once the adapter has
   // been entered, no outcome may be reported as "never executed".
-  claim_acquired: ['adapter_started', 'refused'],
+  claim_acquired: ['adapter_started', 'refused', 'projection_repaired'],
   adapter_started: ['adapter_returned', 'adapter_threw'],
   adapter_returned: ['result_persisted', 'persistence_failed', 'failed_known', 'completed'],
   adapter_threw: ['unresolved'],
-  result_persisted: ['completed'],
+  result_persisted: ['completed', 'projection_repaired'],
   persistence_failed: ['unresolved'],
   refused: [],
   replayed: [],
   claim_blocked: [],
   completed: [],
   failed_known: [],
-  unresolved: [],
+  // The single reconciliation exit from a terminal state. Everything past it is
+  // gated on an explicit authorized decision having already been recorded.
+  unresolved: ['reconciliation_started'],
+  reconciliation_started: ['reconciliation_completed', 'reconciliation_released', 'refused'],
+  // A reconciled success is terminal only once the authoritative durable result
+  // has been committed, exactly like an ordinary execution.
+  reconciliation_completed: ['completed'],
+  // "Confirmed not executed" reuses `failed_known`: authority was released and
+  // no side effect occurred, which is precisely what that state already means,
+  // and it is already excluded from `findExecutionRun` so a corrected retry is
+  // not counted as a duplicate execution.
+  reconciliation_released: ['failed_known'],
+  projection_repaired: ['completed', 'refused'],
 };
 
 export function runStateForMissionRunEvent(type: RuntimeMissionRunEventType): RuntimeMissionRunState {
@@ -291,11 +350,10 @@ export function checkMissionRunTransition(
     return next === 'received' ? null : 'The first run transition must be "received".';
   }
   const previous = history[history.length - 1]!;
-  if (TERMINAL_EVENTS.has(previous)) {
-    return `Run transition "${previous}" is terminal and cannot be followed by "${next}".`;
-  }
   if (!ALLOWED_EVENT_TRANSITIONS[previous].includes(next)) {
-    return `Invalid mission run transition "${previous}" -> "${next}".`;
+    return TERMINAL_EVENTS.has(previous)
+      ? `Run transition "${previous}" is terminal and cannot be followed by "${next}".`
+      : `Invalid mission run transition "${previous}" -> "${next}".`;
   }
   if (next === 'completed' && previous === 'adapter_returned' && history.includes('claim_acquired')) {
     return 'A claimed run cannot complete before its durable mission result is persisted.';

@@ -1092,8 +1092,10 @@ function failingLedgerAt(stateDir: string, failOn: RuntimeMissionRunEventType): 
         },
       };
     },
+    appendToRun: (runId) => inner.appendToRun(runId),
     getRun: (runId) => inner.getRun(runId),
     listRunsByMission: (missionId) => inner.listRunsByMission(missionId),
+    listMissionIds: () => inner.listMissionIds(),
     findExecutionRun: (missionId) => inner.findExecutionRun(missionId),
   };
 }

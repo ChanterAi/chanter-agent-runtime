@@ -189,6 +189,12 @@ export type {
   RuntimeMissionIdempotencyStore,
   RuntimeMissionClaimTicket,
   RuntimeMissionClaimOutcome,
+  RuntimeMissionDurableClaimView,
+  RuntimeMissionDurableCompletedView,
+  RuntimeMissionDurableStateView,
+  RuntimeMissionClaimExpectation,
+  RuntimeMissionClaimCasOutcome,
+  RuntimeMissionResultCommitOutcome,
   ExecuteMissionOptions,
 } from './missions.js';
 export {
@@ -219,6 +225,7 @@ export type {
   RuntimeMissionRunDetail,
   RuntimeMissionRunResultRef,
   RuntimeMissionRunEvent,
+  RuntimeMissionRunReconciliationRef,
   RuntimeMissionRun,
   RuntimeMissionRunTransition,
   RuntimeMissionRunBegin,
@@ -242,6 +249,51 @@ export {
   RUNTIME_MISSION_RUN_LEDGER_DEFAULT_MAX_EVENT_BYTES,
   RUNTIME_MISSION_RUN_LEDGER_MAX_EVENTS,
 } from './durableMissionRunLedger.js';
+
+// ── Generic unknown-outcome reconciliation (P0) ──
+export type {
+  RuntimeReconciliationCategory,
+  RuntimeReconciliationDecisionKind,
+  RuntimeReconciliationBindingRef,
+  RuntimeReconciliationClaimRef,
+  RuntimeReconciliationCompletedRef,
+  RuntimeReconciliationCandidate,
+  RuntimeReconciliationEvidence,
+  RuntimeReconciliationActor,
+  RuntimeReconciliationDecision,
+  RuntimeReconciliationErrorCode,
+  RuntimeReconciliationOutcomeKind,
+  RuntimeReconciliationRecord,
+  RuntimeReconciliationOutcome,
+  RuntimeReconciliationValidationIssue,
+  RuntimeMissionReconciler,
+  ClassifyReconciliationInput,
+} from './missionReconciliation.js';
+export {
+  RUNTIME_RECONCILIATION_OBSERVATION_DOMAIN,
+  RUNTIME_RECONCILIATION_RESULT_DOMAIN,
+  RUNTIME_RECONCILIATION_ENVELOPE_DOMAIN,
+  RUNTIME_RECONCILIATION_MAX_TEXT,
+  RUNTIME_RECONCILIATION_MAX_EVIDENCE,
+  RUNTIME_RECONCILIATION_DEFAULT_LIMIT,
+  RUNTIME_RECONCILIATION_MAX_LIMIT,
+  createReconciliationResultDigest,
+  createReconciliationEnvelopeDigest,
+  createReconciliationObservationToken,
+  classifyReconciliationCandidate,
+  validateReconciliationDecision,
+} from './missionReconciliation.js';
+export type {
+  DurableMissionReconcilerOptions,
+  RuntimeMissionReconciliationErrorCode,
+  RuntimeReconciliationBoundary,
+} from './durableMissionReconciliation.js';
+export {
+  createDurableMissionReconciler,
+  RuntimeMissionReconciliationError,
+  RUNTIME_MISSION_RECONCILIATION_SCHEMA_VERSION,
+  RUNTIME_MISSION_RECONCILIATION_DEFAULT_MAX_RECORD_BYTES,
+} from './durableMissionReconciliation.js';
 
 // ── AutoPoster mission adapter + operations port ──
 export type {

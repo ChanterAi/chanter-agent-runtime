@@ -40,6 +40,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync,
+  existsSync,
   fsyncSync,
   linkSync,
   lstatSync,
@@ -580,6 +581,114 @@ export function createDurableIdempotencyStore(
           binding: held.binding,
         })
       );
+    },
+
+    // -- Reconciliation seam ------------------------------------------------
+
+    inspectDurableState(missionId) {
+      // Both reads throw on untrusted bytes, so a corrupted claim can never be
+      // reported to a reconciler as "no claim".
+      const completed = readCompleted(missionId);
+      const claim = readClaim(missionId);
+      return {
+        missionId,
+        completed: completed
+          ? { completedAt: completed.completedAt, binding: completed.binding, result: completed.result }
+          : null,
+        claim: claim
+          ? {
+            claimId: claim.claimId,
+            state: claim.state,
+            ownerId: claim.ownerId ?? null,
+            acquiredAt: claim.acquiredAt,
+            reason: claim.reason ?? null,
+            binding: claim.binding,
+          }
+          : null,
+      };
+    },
+
+    persistReconciledResult(record) {
+      // Deliberately does not remove the claim: retiring it is a separate
+      // compare-and-set, so a result can be committed before authority moves.
+      //
+      // Publication is `link`, not `rename`: it never replaces an existing
+      // completed record, so a reconciler cannot overwrite a result the owner
+      // committed, and two reconcilers converging on the same mission cannot
+      // race each other's writes (which on Windows surfaces as EPERM rather
+      // than a silent last-writer-wins).
+      const signed = {
+        schemaVersion: RUNTIME_DURABLE_STORE_SCHEMA_VERSION,
+        kind: 'completed' as const,
+        completedAt: new Date().toISOString(),
+        binding: record.binding,
+        result: record.result,
+      };
+      const serialized = JSON.stringify({ ...signed, digest: digestOf(signed) });
+      if (Buffer.byteLength(serialized, 'utf8') > maxRecordBytes) {
+        throw new RuntimeDurableStateError(
+          'RUNTIME_DURABLE_RECORD_TOO_LARGE_TO_WRITE',
+          `Completed mission record exceeds the ${maxRecordBytes} byte bound; raise maxRecordBytes to persist it.`
+        );
+      }
+      const stagedPath = stageFile(missionsDir, serialized);
+      try {
+        linkSync(stagedPath, pathFor(record.binding.missionId, '.json'));
+        return { kind: 'committed' };
+      } catch (error) {
+        if (errnoCode(error) === 'EEXIST') return { kind: 'already_present' };
+        throw new RuntimeDurableStateError(
+          'RUNTIME_DURABLE_WRITE_FAILED',
+          `Unable to publish a durable mission result (${errnoCode(error) ?? 'unknown error'}).`
+        );
+      } finally {
+        removeQuietly(stagedPath);
+      }
+    },
+
+    retireClaim(expected) {
+      const claimPath = pathFor(expected.missionId, '.claim');
+      let held: ClaimFile | undefined;
+      try {
+        held = readClaim(expected.missionId);
+      } catch (error) {
+        // A claim we cannot parse is never removed. Deleting it would destroy
+        // the only evidence that execution authority was ever taken. But a
+        // concurrent retirement can also make the path briefly unreadable on
+        // Windows, so "unreadable" only counts as a conflict while the claim
+        // is actually still there.
+        if (!existsSync(claimPath)) return { kind: 'already_absent' };
+        return {
+          kind: 'conflict',
+          reason: error instanceof RuntimeDurableStateError
+            ? `${error.code}: ${error.message}`
+            : 'The durable claim could not be read.',
+        };
+      }
+      if (!held) return { kind: 'already_absent' };
+      if (held.claimId !== expected.claimId) {
+        return { kind: 'conflict', reason: 'The durable claim no longer has the observed claim id.' };
+      }
+      if (held.state !== expected.state) {
+        return {
+          kind: 'conflict',
+          reason: `The durable claim is now "${held.state}", not the observed "${expected.state}".`,
+        };
+      }
+      // Reported honestly rather than swallowed: a caller told the claim was
+      // retired must be able to rely on it. The desired state is "this claim is
+      // gone", so a failure only counts if the claim survived it.
+      try {
+        unlinkSync(claimPath);
+      } catch (error) {
+        if (errnoCode(error) !== 'ENOENT' && existsSync(claimPath)) {
+          return {
+            kind: 'conflict',
+            reason: `The durable claim could not be retired (${errnoCode(error) ?? 'unknown error'}).`,
+          };
+        }
+      }
+      return { kind: 'applied' };
     },
   };
 }
