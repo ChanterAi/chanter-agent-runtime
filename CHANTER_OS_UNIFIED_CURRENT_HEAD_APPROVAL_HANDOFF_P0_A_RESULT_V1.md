@@ -29,7 +29,7 @@ Revision history of this artifact, so no reader is misled by a superseded claim:
   (`feat(runtime): bind approval handoff to current head`)
 - Artifact commit: `a88d9a8d4f51bc2b6eea31feab49875349f0e647`
 - **Approval-expiry task — starting HEAD:** `a88d9a8d4f51bc2b6eea31feab49875349f0e647`
-- **Approval-expiry task — ending HEAD:** `EXPIRY_COMMIT_SHA`
+- **Approval-expiry task — ending HEAD:** `28d45d443a0be1063e83c8ef5c6919827ec01b12`
 - Push status: **nothing pushed**
 
 ## Does the Prerequisite Now Earn PASS?
@@ -229,7 +229,7 @@ Two required verifications had **no** proof and were added:
 One defect was fixed: `src/index.ts:249` contained double-encoded box-drawing characters
 (`â”€â”€`) where every other section header uses `──`.
 
-### Work completed in the approval-expiry task (`a88d9a8` → `EXPIRY_COMMIT_SHA`)
+### Work completed in the approval-expiry task (`a88d9a8` → `28d45d443a0be1063e83c8ef5c6919827ec01b12`)
 
 Bounded to closing the expiry gap; no consumer migration, contract redesign, or unrelated
 refactor was performed.
@@ -275,7 +275,7 @@ the intended safety property, but it is a breaking change and must be sequenced.
 
 All commands run in the target repository at the working tree described above.
 
-### Approval-expiry task (final, at `EXPIRY_COMMIT_SHA`)
+### Approval-expiry task (final, at `28d45d443a0be1063e83c8ef5c6919827ec01b12`)
 
 | Command | Exit code | Result |
 | --- | --- | --- |
@@ -310,7 +310,7 @@ was caught by a new test rather than by inspection.
 
 ## Changed Files
 
-### Approval-expiry task (`a88d9a8` → `EXPIRY_COMMIT_SHA`)
+### Approval-expiry task (`a88d9a8` → `28d45d443a0be1063e83c8ef5c6919827ec01b12`)
 
 6 files, **+385 / −7**. No file outside `chanter-agent-runtime` was touched.
 
