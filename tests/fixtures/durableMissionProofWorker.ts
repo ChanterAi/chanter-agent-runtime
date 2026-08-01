@@ -39,6 +39,7 @@ import {
   createMissionAdapterRegistry,
   executeMission,
   type RuntimeMissionAdapter,
+  type RuntimeMissionApprovalAuthorityInput,
   type RuntimeMissionDurableStateView,
   type RuntimeMissionRequest,
   type RuntimeMissionResult,
@@ -70,6 +71,8 @@ export interface DurableMissionProofWorkerConfig {
   /** `execute` mode. */
   mission?: RuntimeMissionRequest;
   adapterMode?: DurableMissionProofAdapterMode;
+  /** Exact persisted checkpoint/observation authority for approval-gated execution. */
+  approvalAuthority?: RuntimeMissionApprovalAuthorityInput;
   /** `reconcile` mode: everything but the observation token, which may be read live. */
   decision?: Omit<RuntimeReconciliationDecision, 'observationToken'> & { observationToken?: string };
   /** When true, the worker reads the current candidate token instead of the supplied one. */
@@ -187,6 +190,7 @@ async function main(): Promise<void> {
       registry,
       idempotencyStore: store,
       runLedger: ledger,
+      approvalAuthority: config.approvalAuthority,
     });
   } else if (config.mode === 'reconcile') {
     const supplied = config.decision!;

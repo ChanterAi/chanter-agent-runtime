@@ -78,6 +78,8 @@ export interface RuntimeReconciliationBindingRef {
   downstreamOperationType: string;
   payloadHash: string;
   idempotencyKeyHash: string;
+  /** Persisted approval authority bound into the claim; null for nonapproval missions. */
+  approvalAuthorityBindingHash: string | null;
 }
 
 export interface RuntimeReconciliationClaimRef {
@@ -296,7 +298,9 @@ export function createReconciliationObservationToken(input: {
   completedResultDigest: string | null;
   executionRunId: string | null;
   runEventCount: number;
+  approvalAuthorityBindingHash?: string | null;
 }): string {
+  const approvalAuthorityBindingHash = input.approvalAuthorityBindingHash ?? null;
   return domainDigest(RUNTIME_RECONCILIATION_OBSERVATION_DOMAIN, {
     missionId: input.missionId,
     claimId: input.claim?.claimId ?? null,
@@ -304,6 +308,8 @@ export function createReconciliationObservationToken(input: {
     completedResultDigest: input.completedResultDigest,
     executionRunId: input.executionRunId,
     runEventCount: input.runEventCount,
+    // Preserve the exact v1 token material for legacy and nonapproval claims.
+    ...(approvalAuthorityBindingHash === null ? {} : { approvalAuthorityBindingHash }),
   });
 }
 
@@ -362,6 +368,7 @@ export function classifyReconciliationCandidate(
       provider: bindingSource.provider,
       downstreamOperationType: bindingSource.downstreamOperationType,
       payloadHash: bindingSource.payloadHash,
+      approvalAuthorityBindingHash: bindingSource.approvalAuthorityBindingHash ?? null,
       // The raw caller key is never carried into a candidate.
       idempotencyKeyHash: createHash('sha256')
         .update(`runtime-mission-run-idempotency-key-v1 ${bindingSource.idempotencyKey}`)
@@ -381,6 +388,7 @@ export function classifyReconciliationCandidate(
       completedResultDigest: completedRef?.resultDigest ?? null,
       executionRunId: run?.runId ?? null,
       runEventCount: run?.events.length ?? 0,
+      approvalAuthorityBindingHash: binding?.approvalAuthorityBindingHash ?? null,
     }),
     executionRunId: run?.runId ?? null,
     runState: run?.state ?? null,

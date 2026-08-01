@@ -3,16 +3,52 @@
  * and truthful failure propagation.
  */
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, describe, it } from 'node:test';
 
 import {
-  createInMemoryIdempotencyStore,
   createMissionAdapterRegistry,
   createRuntimeMissionPayloadHash,
   executeMission,
+  type ExecuteMissionOptions,
   type RuntimeMissionAdapter,
+  type RuntimeMissionAdapterRegistry,
+  type RuntimeMissionIdempotencyStore,
   type RuntimeMissionRequest,
 } from '../src/missions.js';
+import { createDurableMissionRunLedger } from '../src/durableMissionRunLedger.js';
+import {
+  createApprovalAuthorityHarness,
+  type ApprovalAuthorityHarness,
+} from './fixtures/approvalAuthorityHarness.js';
+
+const approvalTestRoot = mkdtempSync(join(tmpdir(), 'chanter-missions-approval-'));
+let approvalCaseCounter = 0;
+
+after(() => {
+  rmSync(approvalTestRoot, { recursive: true, force: true });
+});
+
+function newApprovalHarness(): ApprovalAuthorityHarness {
+  return createApprovalAuthorityHarness(
+    join(approvalTestRoot, `case-${++approvalCaseCounter}`)
+  );
+}
+
+async function approvedExecutionOptions(
+  harness: ApprovalAuthorityHarness,
+  request: RuntimeMissionRequest,
+  registry: RuntimeMissionAdapterRegistry
+): Promise<ExecuteMissionOptions> {
+  return {
+    registry,
+    idempotencyStore: harness.store,
+    runLedger: harness.runLedger,
+    approvalAuthority: await harness.approve(request, registry, 'auto_poster:test.write'),
+  };
+}
 
 function makeAdapter(overrides: Partial<RuntimeMissionAdapter> = {}): {
   adapter: RuntimeMissionAdapter;
@@ -182,10 +218,14 @@ describe('executeMission — approval gate', () => {
   it('blocks a write action without approval and never reaches the adapter', async () => {
     const { adapter, calls } = makeAdapter();
     const registry = createMissionAdapterRegistry([adapter]);
-    const result = await executeMission(
-      makeRequest({ action: 'test.write', idempotencyKey: 'key-1' }),
-      { registry }
-    );
+    const request = makeRequest({ action: 'test.write', idempotencyKey: 'key-1' });
+    const harness = newApprovalHarness();
+    const result = await executeMission(request, {
+      registry,
+      idempotencyStore: harness.store,
+      runLedger: harness.runLedger,
+      approvalAuthority: harness.authorityFor(request, 'auto_poster:test.write'),
+    });
 
     assert.equal(result.status, 'approval_required');
     assert.equal(result.approvalDecision.required, true);
@@ -195,7 +235,7 @@ describe('executeMission — approval gate', () => {
     assert.equal(result.evidence!.status, 'approval_required');
   });
 
-  it('approved=true without approvedBy still refuses to execute', async () => {
+  it('transient approved=true without persisted authority fails closed', async () => {
     const { adapter, calls } = makeAdapter();
     const registry = createMissionAdapterRegistry([adapter]);
     const result = await executeMission(
@@ -203,20 +243,19 @@ describe('executeMission — approval gate', () => {
       { registry }
     );
 
-    assert.equal(result.status, 'approval_required');
+    assert.equal(result.status, 'failed');
+    assert.equal(result.errors[0]?.code, 'RUNTIME_APPROVAL_PERSISTED_AUTHORITY_REQUIRED');
     assert.equal(calls.length, 0);
   });
 
   it('an approved write reaches the adapter and records the approver', async () => {
     const { adapter, calls } = makeAdapter();
     const registry = createMissionAdapterRegistry([adapter]);
-    const result = await executeMission(
-      makeRequest({
-        action: 'test.write',
-        idempotencyKey: 'key-3',
-        approval: { approved: true, approvedBy: 'founder' },
-      }),
-      { registry }
+    const request = makeRequest({ action: 'test.write', idempotencyKey: 'key-3' });
+    const result = await newApprovalHarness().executeApproved(
+      request,
+      registry,
+      'auto_poster:test.write'
     );
 
     assert.equal(result.status, 'succeeded');
@@ -228,10 +267,14 @@ describe('executeMission — approval gate', () => {
   it('a write action without an idempotency key fails closed before approval', async () => {
     const { adapter, calls } = makeAdapter();
     const registry = createMissionAdapterRegistry([adapter]);
-    const result = await executeMission(
-      makeRequest({ action: 'test.write', approval: { approved: true, approvedBy: 'founder' } }),
-      { registry }
-    );
+    const request = makeRequest({ action: 'test.write' });
+    const harness = newApprovalHarness();
+    const result = await executeMission(request, {
+      registry,
+      idempotencyStore: harness.store,
+      runLedger: harness.runLedger,
+      approvalAuthority: harness.authorityFor(request, 'auto_poster:test.write'),
+    });
 
     assert.equal(result.status, 'validation_failed');
     assert.equal(result.errors[0]!.code, 'MISSING_IDEMPOTENCY_KEY');
@@ -243,21 +286,15 @@ describe('executeMission — idempotency', () => {
   it('an exact mission replay does not execute twice and reports the authoritative mission', async () => {
     const { adapter, calls } = makeAdapter();
     const registry = createMissionAdapterRegistry([adapter]);
-    const store = createInMemoryIdempotencyStore();
+    const harness = newApprovalHarness();
     const base = {
       action: 'test.write',
       idempotencyKey: 'same-key',
-      approval: { approved: true, approvedBy: 'founder' },
     };
+    const request = makeRequest({ ...base, missionId: 'mission-a' });
 
-    const first = await executeMission(makeRequest({ ...base, missionId: 'mission-a' }), {
-      registry,
-      idempotencyStore: store,
-    });
-    const second = await executeMission(makeRequest({ ...base, missionId: 'mission-a' }), {
-      registry,
-      idempotencyStore: store,
-    });
+    const first = await harness.executeApproved(request, registry, 'auto_poster:test.write');
+    const second = await harness.executeApproved(request, registry, 'auto_poster:test.write');
 
     assert.equal(first.status, 'succeeded');
     assert.equal(first.idempotency.outcome, 'first_execution');
@@ -278,25 +315,25 @@ describe('executeMission — idempotency', () => {
       },
     });
     const registry = createMissionAdapterRegistry([adapter]);
-    const store = createInMemoryIdempotencyStore();
+    const harness = newApprovalHarness();
     const write = {
       action: 'test.write',
       idempotencyKey: 'same-caller-key',
-      approval: { approved: true, approvedBy: 'founder' },
     };
+    const requestA = makeRequest({
+      ...write,
+      missionId: 'mission-a',
+      tenant: { userId: 'owner', workspaceId: 'workspace-a' },
+    });
+    const requestB = makeRequest({
+      ...write,
+      missionId: 'mission-b',
+      tenant: { userId: 'owner', workspaceId: 'workspace-b' },
+    });
 
-    const workspaceA = await executeMission(
-      makeRequest({ ...write, missionId: 'mission-a', tenant: { userId: 'owner', workspaceId: 'workspace-a' } }),
-      { registry, idempotencyStore: store }
-    );
-    const workspaceB = await executeMission(
-      makeRequest({ ...write, missionId: 'mission-b', tenant: { userId: 'owner', workspaceId: 'workspace-b' } }),
-      { registry, idempotencyStore: store }
-    );
-    const replayA = await executeMission(
-      makeRequest({ ...write, missionId: 'mission-a', tenant: { userId: 'owner', workspaceId: 'workspace-a' } }),
-      { registry, idempotencyStore: store }
-    );
+    const workspaceA = await harness.executeApproved(requestA, registry, 'auto_poster:test.write');
+    const workspaceB = await harness.executeApproved(requestB, registry, 'auto_poster:test.write');
+    const replayA = await harness.executeApproved(requestA, registry, 'auto_poster:test.write');
 
     assert.equal(workspaceA.status, 'succeeded');
     assert.equal(workspaceB.status, 'succeeded');
@@ -320,44 +357,29 @@ describe('executeMission — idempotency', () => {
       },
     });
     const registry = createMissionAdapterRegistry([adapter]);
-    const store = createInMemoryIdempotencyStore();
+    const harness = newApprovalHarness();
     const tenantA = { userId: 'owner', workspaceId: 'workspace-a', accountId: 'CaseSensitive-A' };
     const tenantB = { ...tenantA, accountId: 'casesensitive-a' };
+    const requestA = makeRequest({
+      missionId: 'mission-write-a',
+      action: 'test.write',
+      tenant: tenantA,
+      idempotencyKey: 'shared-key',
+    });
+    const requestB = makeRequest({
+      missionId: 'mission-write-b',
+      action: 'test.write',
+      tenant: tenantB,
+      idempotencyKey: 'shared-key',
+    });
 
     const read = await executeMission(
       makeRequest({ missionId: 'mission-read', action: 'test.read', tenant: tenantA, idempotencyKey: 'shared-key' }),
-      { registry, idempotencyStore: store }
+      { registry, idempotencyStore: harness.store, runLedger: harness.runLedger }
     );
-    const writeA = await executeMission(
-      makeRequest({
-        missionId: 'mission-write-a',
-        action: 'test.write',
-        tenant: tenantA,
-        idempotencyKey: 'shared-key',
-        approval: { approved: true, approvedBy: 'founder' },
-      }),
-      { registry, idempotencyStore: store }
-    );
-    const writeB = await executeMission(
-      makeRequest({
-        missionId: 'mission-write-b',
-        action: 'test.write',
-        tenant: tenantB,
-        idempotencyKey: 'shared-key',
-        approval: { approved: true, approvedBy: 'founder' },
-      }),
-      { registry, idempotencyStore: store }
-    );
-    const replayA = await executeMission(
-      makeRequest({
-        missionId: 'mission-write-a',
-        action: 'test.write',
-        tenant: tenantA,
-        idempotencyKey: 'shared-key',
-        approval: { approved: true, approvedBy: 'founder' },
-      }),
-      { registry, idempotencyStore: store }
-    );
+    const writeA = await harness.executeApproved(requestA, registry, 'auto_poster:test.write');
+    const writeB = await harness.executeApproved(requestB, registry, 'auto_poster:test.write');
+    const replayA = await harness.executeApproved(requestA, registry, 'auto_poster:test.write');
 
     assert.equal(read.status, 'succeeded');
     assert.equal(writeA.status, 'succeeded');
@@ -371,20 +393,28 @@ describe('executeMission — idempotency', () => {
   it('an approval-refused mission does not consume its idempotency key', async () => {
     const { adapter, calls } = makeAdapter();
     const registry = createMissionAdapterRegistry([adapter]);
-    const store = createInMemoryIdempotencyStore();
+    const harness = newApprovalHarness();
+    const pendingRequest = makeRequest({
+      missionId: 'mission-a',
+      action: 'test.write',
+      idempotencyKey: 'retry-key',
+    });
+    const retryRequest = makeRequest({
+      missionId: 'mission-b',
+      action: 'test.write',
+      idempotencyKey: 'retry-key',
+    });
 
-    const refused = await executeMission(
-      makeRequest({ missionId: 'mission-a', action: 'test.write', idempotencyKey: 'retry-key' }),
-      { registry, idempotencyStore: store }
-    );
-    const retried = await executeMission(
-      makeRequest({
-        missionId: 'mission-b',
-        action: 'test.write',
-        idempotencyKey: 'retry-key',
-        approval: { approved: true, approvedBy: 'founder' },
-      }),
-      { registry, idempotencyStore: store }
+    const refused = await executeMission(pendingRequest, {
+      registry,
+      idempotencyStore: harness.store,
+      runLedger: harness.runLedger,
+      approvalAuthority: harness.authorityFor(pendingRequest, 'auto_poster:test.write'),
+    });
+    const retried = await harness.executeApproved(
+      retryRequest,
+      registry,
+      'auto_poster:test.write'
     );
 
     assert.equal(refused.status, 'approval_required');
@@ -408,21 +438,24 @@ describe('executeMission — idempotency', () => {
       },
     });
     const registry = createMissionAdapterRegistry([adapter]);
-    const store = createInMemoryIdempotencyStore();
+    const harness = newApprovalHarness();
     const request = {
       action: 'test.write',
       idempotencyKey: 'denial-retry-key',
-      approval: { approved: true, approvedBy: 'founder' },
     };
+    const deniedRequest = makeRequest({ ...request, missionId: 'mission-denied' });
+    const retryRequest = makeRequest({ ...request, missionId: 'mission-retried' });
 
-    const denied = await executeMission(makeRequest({ ...request, missionId: 'mission-denied' }), {
+    const denied = await harness.executeApproved(
+      deniedRequest,
       registry,
-      idempotencyStore: store,
-    });
-    const retried = await executeMission(makeRequest({ ...request, missionId: 'mission-retried' }), {
+      'auto_poster:test.write'
+    );
+    const retried = await harness.executeApproved(
+      retryRequest,
       registry,
-      idempotencyStore: store,
-    });
+      'auto_poster:test.write'
+    );
 
     assert.equal(denied.status, 'denied');
     assert.equal(retried.status, 'succeeded');
@@ -440,17 +473,18 @@ describe('executeMission — idempotency', () => {
       },
     });
     const registry = createMissionAdapterRegistry([adapter]);
-    const store = createInMemoryIdempotencyStore();
+    const harness = newApprovalHarness();
     const base = {
       action: 'test.write',
       tenant: { userId: 'owner', workspaceId: 'workspace-a', accountId: 'Account-A' },
       idempotencyKey: 'concurrent-key',
-      approval: { approved: true, approvedBy: 'founder' },
     };
+    const request = makeRequest({ ...base, missionId: 'mission-concurrent-a' });
+    const options = await approvedExecutionOptions(harness, request, registry);
 
     const [first, replay] = await Promise.all([
-      executeMission(makeRequest({ ...base, missionId: 'mission-concurrent-a' }), { registry, idempotencyStore: store }),
-      executeMission(makeRequest({ ...base, missionId: 'mission-concurrent-a' }), { registry, idempotencyStore: store }),
+      executeMission(request, options),
+      executeMission(request, options),
     ]);
 
     assert.equal(first.status, 'succeeded');
@@ -475,17 +509,18 @@ describe('executeMission — idempotency', () => {
       },
     });
     const registry = createMissionAdapterRegistry([adapter]);
-    const store = createInMemoryIdempotencyStore();
+    const harness = newApprovalHarness();
     const base = {
       action: 'test.write',
       tenant: { userId: 'owner', workspaceId: 'workspace-a', accountId: 'Account-A' },
       idempotencyKey: 'concurrent-denial-key',
-      approval: { approved: true, approvedBy: 'founder' },
     };
+    const request = makeRequest({ ...base, missionId: 'mission-denial-a' });
+    const options = await approvedExecutionOptions(harness, request, registry);
 
     const [first, replay] = await Promise.all([
-      executeMission(makeRequest({ ...base, missionId: 'mission-denial-a' }), { registry, idempotencyStore: store }),
-      executeMission(makeRequest({ ...base, missionId: 'mission-denial-a' }), { registry, idempotencyStore: store }),
+      executeMission(request, options),
+      executeMission(request, options),
     ]);
     assert.equal(first.status, 'denied');
     assert.equal(replay.status, 'denied');
@@ -493,10 +528,7 @@ describe('executeMission — idempotency', () => {
     assert.equal(replay.idempotency.outcome, 'duplicate');
     assert.equal(attempts, 1, 'the concurrent request shares the refusal instead of retrying');
 
-    const manualRetry = await executeMission(makeRequest({ ...base, missionId: 'mission-denial-a' }), {
-      registry,
-      idempotencyStore: store,
-    });
+    const manualRetry = await executeMission(request, options);
     assert.equal(manualRetry.status, 'denied');
     assert.equal(manualRetry.idempotency.outcome, 'first_execution');
     assert.equal(attempts, 2, 'a later explicit retry remains possible because failures are not cached');
@@ -517,7 +549,6 @@ describe('executeMission — idempotency', () => {
         scheduledAt: '2026-07-20T12:00:00.000Z',
       },
       idempotencyKey: 'Raw-Key-A',
-      approval: { approved: true, approvedBy: 'founder' },
     });
     const mutations: Array<{
       label: string;
@@ -538,9 +569,10 @@ describe('executeMission — idempotency', () => {
     for (const mutation of mutations) {
       const { adapter, calls } = makeAdapter();
       const registry = createMissionAdapterRegistry([adapter]);
-      const store = createInMemoryIdempotencyStore();
-      const first = await executeMission(baseline, { registry, idempotencyStore: store });
-      const rejected = await executeMission(mutation.request, { registry, idempotencyStore: store });
+      const harness = newApprovalHarness();
+      const options = await approvedExecutionOptions(harness, baseline, registry);
+      const first = await executeMission(baseline, options);
+      const rejected = await executeMission(mutation.request, options);
       assert.equal(first.status, 'succeeded', mutation.label);
       assert.equal(rejected.status, 'validation_failed', mutation.label);
       assert.equal(rejected.errors[0]?.code, mutation.code, mutation.label);
@@ -567,14 +599,13 @@ describe('executeMission — idempotency', () => {
       missionId: 'mission-runtime-boundaries',
       action: 'test.write',
       idempotencyKey: 'boundary-key',
-      approval: { approved: true, approvedBy: 'founder' },
     });
 
-    const beforeStore = createInMemoryIdempotencyStore();
+    const beforeHarness = newApprovalHarness();
+    const beforeOptions = await approvedExecutionOptions(beforeHarness, request, registry);
     await assert.rejects(
       executeMission(request, {
-        registry,
-        idempotencyStore: beforeStore,
+        ...beforeOptions,
         failureInjector(boundary) {
           if (boundary === 'after_runtime_receives_queue_id_before_result_persistence') {
             throw new Error('injected-before-runtime-result-persistence');
@@ -583,13 +614,13 @@ describe('executeMission — idempotency', () => {
       }),
       /injected-before-runtime-result-persistence/
     );
-    assert.equal(beforeStore.getByMissionId(request.missionId), undefined);
+    assert.equal(beforeHarness.store.getByMissionId(request.missionId), undefined);
 
-    const afterStore = createInMemoryIdempotencyStore();
+    const afterHarness = newApprovalHarness();
+    const afterOptions = await approvedExecutionOptions(afterHarness, request, registry);
     await assert.rejects(
       executeMission(request, {
-        registry,
-        idempotencyStore: afterStore,
+        ...afterOptions,
         failureInjector(boundary) {
           if (boundary === 'after_runtime_result_persistence') {
             throw new Error('injected-after-runtime-result-persistence');
@@ -598,8 +629,8 @@ describe('executeMission — idempotency', () => {
       }),
       /injected-after-runtime-result-persistence/
     );
-    assert.ok(afterStore.getByMissionId(request.missionId));
-    const replay = await executeMission(request, { registry, idempotencyStore: afterStore });
+    assert.ok(afterHarness.store.getByMissionId(request.missionId));
+    const replay = await executeMission(request, afterOptions);
     assert.equal(replay.status, 'duplicate');
     assert.equal(attempts, 2, 'the persisted result suppresses a third adapter execution');
   });
@@ -652,6 +683,88 @@ describe('executeMission — truthful failure propagation', () => {
     assert.equal(result.status, 'failed');
     assert.equal(result.errors[0]!.code, 'ADAPTER_EXCEPTION');
     assert.match(result.errors[0]!.message, /unexpected explosion/);
+  });
+
+  it('keeps adapter outcomes fail-closed when exact claim cleanup cannot be proven', async () => {
+    const durableAdapter = (execute: RuntimeMissionAdapter['execute']) => makeAdapter({
+      actions: [{
+        action: 'test.read',
+        description: 'durable local action',
+        policyActionType: 'read',
+        riskLevel: 'low',
+        executionPolicy: 'local_only',
+        requiresIdempotencyKey: true,
+      }],
+      execute,
+    }).adapter;
+    const storeWith = (
+      mode: 'abandon_throws' | 'release_conflicts' | 'release_void',
+    ): RuntimeMissionIdempotencyStore => ({
+      getByMissionId() { return undefined; },
+      set() {},
+      claimExecution(binding) {
+        return {
+          kind: 'claimed',
+          claim: {
+            missionId: binding.missionId,
+            claimId: `claim-${mode}`,
+            acquiredAt: '2026-08-01T00:00:00.000Z',
+          },
+        };
+      },
+      abandonExecution() {
+        if (mode === 'abandon_throws') throw new Error('strict pin cleanup failed');
+      },
+      releaseExecution() {
+        if (mode === 'release_conflicts') {
+          return { kind: 'conflict', reason: 'strict pin cleanup failed' };
+        }
+        if (mode === 'release_void') return undefined;
+        return { kind: 'applied' };
+      },
+    });
+    const request = makeRequest({ idempotencyKey: 'durable-cleanup-key' });
+
+    const unknown = await executeMission(request, {
+      registry: createMissionAdapterRegistry([durableAdapter(async () => {
+        throw new Error('unknown adapter outcome');
+      })]),
+      idempotencyStore: storeWith('abandon_throws'),
+    });
+    assert.equal(unknown.status, 'failed');
+    assert.ok(unknown.errors.some((error) => error.code === 'RUNTIME_DURABLE_CLAIM_STATE_UNPROVEN'));
+    assert.ok(unknown.warnings.some((warning) => warning.includes('remains fail-closed')));
+
+    const knownLedger = createDurableMissionRunLedger({
+      stateDir: join(approvalTestRoot, 'known-cleanup-ledger'),
+    });
+    const known = await executeMission({ ...request, missionId: 'mission-known-cleanup' }, {
+      registry: createMissionAdapterRegistry([durableAdapter(async () => ({
+        ok: false,
+        status: 'failed',
+        errors: [{ code: 'KNOWN_FAILURE', message: 'No side effect occurred.' }],
+      }))]),
+      idempotencyStore: storeWith('release_conflicts'),
+      runLedger: knownLedger,
+    });
+    assert.equal(known.status, 'failed');
+    assert.ok(known.errors.some((error) => error.code === 'RUNTIME_DURABLE_CLAIM_NOT_RELEASED'));
+    assert.ok(known.warnings.some((warning) => warning.includes('retries remain fail-closed')));
+    const knownRun = knownLedger.listRunsByMission('mission-known-cleanup')[0];
+    assert.equal(knownRun?.state, 'unresolved');
+    assert.equal(knownRun?.events.at(-1)?.type, 'unresolved');
+
+    const legacyVoid = await executeMission({ ...request, missionId: 'mission-legacy-void-release' }, {
+      registry: createMissionAdapterRegistry([durableAdapter(async () => ({
+        ok: false,
+        status: 'failed',
+        errors: [{ code: 'KNOWN_FAILURE', message: 'No side effect occurred.' }],
+      }))]),
+      idempotencyStore: storeWith('release_void'),
+    });
+    assert.equal(legacyVoid.status, 'failed');
+    assert.deepEqual(legacyVoid.errors.map((error) => error.code), ['KNOWN_FAILURE']);
+    assert.equal(legacyVoid.warnings.some((warning) => warning.includes('retries remain fail-closed')), false);
   });
 });
 

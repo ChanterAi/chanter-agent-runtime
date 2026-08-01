@@ -47,8 +47,15 @@ import type {
   RuntimeReconciliationDecision,
 } from '../src/missionReconciliation.js';
 import type { RuntimeMissionRun, RuntimeMissionRunEventType } from '../src/missionRunLedger.js';
-import type { RuntimeMissionRequest, RuntimeMissionResult } from '../src/missions.js';
+import {
+  createMissionAdapterRegistry,
+  type RuntimeMissionAdapter,
+  type RuntimeMissionApprovalAuthorityInput,
+  type RuntimeMissionRequest,
+  type RuntimeMissionResult,
+} from '../src/missions.js';
 import type { JsonValue } from '../src/types.js';
+import { createApprovalAuthorityHarness } from './fixtures/approvalAuthorityHarness.js';
 import type {
   DurableMissionProofReport,
   DurableMissionProofWorkerConfig,
@@ -61,6 +68,7 @@ import type {
  * suites restate theirs.
  */
 const PROOF_ACTION = 'proof.durable.publish';
+const PROOF_OPERATION = `auto_poster:${PROOF_ACTION}`;
 
 const workerPath = fileURLToPath(new URL('./fixtures/durableMissionProofWorker.js', import.meta.url));
 const testRoot = mkdtempSync(join(tmpdir(), 'chanter-e2e-mission-'));
@@ -155,12 +163,29 @@ function makeMission(overrides: Partial<RuntimeMissionRequest> = {}): RuntimeMis
     actor: { id: 'founder', kind: 'human' },
     tenant: { userId: 'owner-1', workspaceId: 'workspace-1', accountId: 'account-1' },
     input: { caption: 'ship it', provider: 'tiktok' },
-    // The proof action is high-risk and publish-guarded, so this is load-bearing.
-    approval: { approved: true, approvedBy: 'founder' },
     idempotencyKey: 'idem-e2e',
     ...overrides,
   };
 }
+
+const approvalPreparationAdapter: RuntimeMissionAdapter = {
+  id: 'durable-proof-approval-preparation',
+  product: 'auto_poster',
+  version: '1.0.0',
+  actions: [{
+    action: PROOF_ACTION,
+    description: 'persists approval authority for the durable proof action',
+    policyActionType: 'write',
+    riskLevel: 'high',
+    executionPolicy: 'publish_guarded',
+    requiresIdempotencyKey: true,
+  }],
+  async execute() {
+    throw new Error('Approval preparation must never invoke the adapter.');
+  },
+};
+
+const approvalPreparationRegistry = createMissionAdapterRegistry([approvalPreparationAdapter]);
 
 function makeAuthoritativeResult(missionId: string, output: JsonValue): RuntimeMissionResult {
   return {
@@ -239,6 +264,34 @@ function runWorker(testCase: TestCase, config: WorkerConfig): DurableMissionProo
   return report;
 }
 
+async function preparePersistedApproval(
+  testCase: TestCase,
+  mission: RuntimeMissionRequest
+): Promise<{
+  pending: DurableMissionProofReport;
+  authority: RuntimeMissionApprovalAuthorityInput;
+}> {
+  const harness = createApprovalAuthorityHarness(testCase.root);
+  const pendingAuthority = harness.authorityFor(mission, PROOF_OPERATION);
+  const pending = runWorker(testCase, {
+    mode: 'execute',
+    adapterMode: 'succeed',
+    mission,
+    approvalAuthority: pendingAuthority,
+  });
+  const pendingResult = missionResultOf(pending);
+  assert.equal(pendingResult.status, 'approval_required');
+  assert.equal(pendingResult.errors[0]?.code, 'RUNTIME_APPROVAL_OBSERVATION_MISSING');
+  assert.equal(sideEffectCount(testCase), 0, 'checkpoint persistence must not enter the adapter');
+  assert.equal(pending.durableState?.claim, null, 'checkpoint persistence takes no execution claim');
+  const authority = await harness.approve(
+    mission,
+    approvalPreparationRegistry,
+    PROOF_OPERATION
+  );
+  return { pending, authority };
+}
+
 /** Starts a worker that is expected to block, so the parent can observe it live. */
 function startWorker(testCase: TestCase, config: WorkerConfig): ChildProcess {
   const { configPath } = writeWorkerConfig(testCase, config);
@@ -276,7 +329,9 @@ function openLocalReconciler(testCase: TestCase): RuntimeMissionReconciler {
 /** The canonical ordered chain from request to durable success. */
 const SUCCESSFUL_EXECUTION_CHAIN: RuntimeMissionRunEventType[] = [
   'received',
+  'approval_resume_requested',
   'claim_acquired',
+  'approval_authority_accepted',
   'adapter_started',
   'adapter_returned',
   'result_persisted',
@@ -287,7 +342,7 @@ const SUCCESSFUL_EXECUTION_CHAIN: RuntimeMissionRunEventType[] = [
 
 describe('durable end-to-end mission proof', () => {
   describe('Proof A — normal durable success and restart replay', () => {
-    it('carries one mission from gated intent to durable truth and replays it after restart', () => {
+    it('carries one mission from gated intent to durable truth and replays it after restart', async () => {
       const testCase = newCase();
       const missionId = 'mission-e2e-a';
       const mission = makeMission({ missionId, idempotencyKey: 'idem-e2e-a' });
@@ -304,30 +359,38 @@ describe('durable end-to-end mission proof', () => {
       assert.equal(unkeyed.durableState?.claim, null, 'a refused mission must not take execution authority');
       assert.equal(unkeyed.durableState?.completed, null);
 
-      // 2. The approval gate runs before execution authority, not after it.
-      const unapproved = runWorker(testCase, {
-        mode: 'execute',
-        adapterMode: 'succeed',
-        mission: { ...mission, approval: undefined },
-      });
+      // 2. A worker persists the immutable checkpoint and stops before authority.
+      const prepared = await preparePersistedApproval(testCase, mission);
+      const unapproved = prepared.pending;
       const unapprovedResult = missionResultOf(unapproved);
       assert.equal(unapprovedResult.status, 'approval_required');
-      assert.equal(unapprovedResult.errors[0]?.code, 'APPROVAL_REQUIRED');
+      assert.equal(unapprovedResult.errors[0]?.code, 'RUNTIME_APPROVAL_OBSERVATION_MISSING');
       assert.equal(unapprovedResult.approvalDecision.required, true);
       assert.equal(unapprovedResult.approvalDecision.approved, false);
       assert.equal(sideEffectCount(testCase), 0, 'an unapproved mission must never reach the adapter');
       assert.equal(unapproved.durableState?.claim, null);
       assert.equal(unapproved.durableState?.completed, null);
+      const pendingRun = unapproved.runs.find((run) => run.state === 'approval_pending');
+      assert.ok(pendingRun, 'the persisted checkpoint has its own terminal pending run');
+      assert.deepEqual(eventTypes(pendingRun), ['received', 'approval_pending']);
 
-      // 3. The corrected, approved mission executes exactly once.
-      const first = runWorker(testCase, { mode: 'execute', adapterMode: 'succeed', mission });
+      // 3. A fresh worker resumes from the separately persisted observation.
+      const first = runWorker(testCase, {
+        mode: 'execute',
+        adapterMode: 'succeed',
+        mission,
+        approvalAuthority: prepared.authority,
+      });
       const firstResult = missionResultOf(first);
       assert.equal(firstResult.status, 'succeeded');
       assert.deepEqual(firstResult.warnings, [], 'a clean execution records no ledger warnings');
       assert.equal(firstResult.idempotency.outcome, 'first_execution');
       assert.equal(firstResult.idempotency.key, 'idem-e2e-a');
       assert.equal(firstResult.policyDecision?.allowed, true);
-      assert.deepEqual(firstResult.approvalDecision, { required: true, approved: true, approvedBy: 'founder' });
+      assert.equal(firstResult.approvalDecision.required, true);
+      assert.equal(firstResult.approvalDecision.approved, true);
+      assert.equal(firstResult.approvalDecision.approvedBy, 'founder');
+      assert.equal(firstResult.approvalDecision.authority?.state, 'approved');
       assert.equal(sideEffectCount(testCase), 1, 'exactly one adapter side effect');
       assert.ok(first.durableState?.completed, 'the authoritative mission result is durable');
       assert.equal(first.durableState?.claim, null, 'the claim is retired by the completed record');
@@ -340,7 +403,12 @@ describe('durable end-to-end mission proof', () => {
       assert.equal(executionRun.state, 'completed');
 
       // 4. Restart: a brand-new process over the same state directory.
-      const replay = runWorker(testCase, { mode: 'execute', adapterMode: 'succeed', mission });
+      const replay = runWorker(testCase, {
+        mode: 'execute',
+        adapterMode: 'succeed',
+        mission,
+        approvalAuthority: prepared.authority,
+      });
       const replayResult = missionResultOf(replay);
       assert.equal(replayResult.status, 'duplicate');
       assert.equal(replayResult.idempotency.outcome, 'duplicate');
@@ -360,7 +428,8 @@ describe('durable end-to-end mission proof', () => {
 
       // Append-only ledger: four submissions, four runs, one authoritative path.
       assert.equal(replay.runs.length, 4);
-      assert.equal(replay.runs.filter((run) => run.state === 'refused').length, 2);
+      assert.equal(replay.runs.filter((run) => run.state === 'refused').length, 1);
+      assert.equal(replay.runs.filter((run) => run.state === 'approval_pending').length, 1);
       const settledExecutionRun = theExecutionRun(replay.runs);
       assert.equal(settledExecutionRun.runId, executionRun.runId);
       assert.deepEqual(eventTypes(settledExecutionRun), SUCCESSFUL_EXECUTION_CHAIN);
@@ -378,13 +447,20 @@ describe('durable end-to-end mission proof', () => {
   });
 
   describe('Proof B — ambiguous side effect, authorized confirm-completed, restart replay', () => {
-    it('resolves an unknown outcome with exactly one decision and replays the reconciled result', () => {
+    it('resolves an unknown outcome with exactly one decision and replays the reconciled result', async () => {
       const testCase = newCase();
       const missionId = 'mission-e2e-b';
       const mission = makeMission({ missionId, idempotencyKey: 'idem-e2e-b' });
 
+      const prepared = await preparePersistedApproval(testCase, mission);
+
       // 1-3. Process A: authority, exactly one side effect, then loss of contact.
-      const ambiguous = runWorker(testCase, { mode: 'execute', adapterMode: 'ambiguous', mission });
+      const ambiguous = runWorker(testCase, {
+        mode: 'execute',
+        adapterMode: 'ambiguous',
+        mission,
+        approvalAuthority: prepared.authority,
+      });
       const ambiguousResult = missionResultOf(ambiguous);
       assert.equal(ambiguousResult.status, 'failed');
       assert.equal(ambiguousResult.errors[0]?.code, 'ADAPTER_EXCEPTION');
@@ -393,7 +469,8 @@ describe('durable end-to-end mission proof', () => {
       assert.equal(ambiguous.durableState?.completed, null);
       const ambiguousRun = theExecutionRun(ambiguous.runs);
       assert.deepEqual(eventTypes(ambiguousRun), [
-        'received', 'claim_acquired', 'adapter_started', 'adapter_threw', 'unresolved',
+        'received', 'approval_resume_requested', 'claim_acquired',
+        'approval_authority_accepted', 'adapter_started', 'adapter_threw', 'unresolved',
       ]);
 
       // 4. Process B: a fresh process classifies the mission from disk alone.
@@ -440,7 +517,8 @@ describe('durable end-to-end mission proof', () => {
       assert.deepEqual(applied.durableState?.completed?.result.output, authoritativeOutput);
       const reconciledRun = theExecutionRun(applied.runs);
       assert.deepEqual(eventTypes(reconciledRun), [
-        'received', 'claim_acquired', 'adapter_started', 'adapter_threw', 'unresolved',
+        'received', 'approval_resume_requested', 'claim_acquired',
+        'approval_authority_accepted', 'adapter_started', 'adapter_threw', 'unresolved',
         'reconciliation_started', 'reconciliation_completed', 'completed',
       ]);
       assert.equal(countEvents(reconciledRun, 'completed'), 1, 'terminal completed transition: exactly 1');
@@ -454,7 +532,12 @@ describe('durable end-to-end mission proof', () => {
       assert.equal(sideEffectCount(testCase), 1);
 
       // 10-12. Restart and resubmit the original mission.
-      const replay = runWorker(testCase, { mode: 'execute', adapterMode: 'succeed', mission });
+      const replay = runWorker(testCase, {
+        mode: 'execute',
+        adapterMode: 'succeed',
+        mission,
+        approvalAuthority: prepared.authority,
+      });
       const replayResult = missionResultOf(replay);
       assert.equal(replayResult.status, 'duplicate');
       assert.equal(replayResult.idempotency.outcome, 'duplicate');
@@ -466,16 +549,19 @@ describe('durable end-to-end mission proof', () => {
   });
 
   describe('Proof C — confirm-not-executed and corrected explicit retry', () => {
-    it('releases only a provably unexecuted claim and lets one corrected retry execute once', () => {
+    it('releases only a provably unexecuted claim and lets one corrected retry execute once', async () => {
       const testCase = newCase();
       const missionId = 'mission-e2e-c';
       const mission = makeMission({ missionId, idempotencyKey: 'idem-e2e-c' });
+
+      const prepared = await preparePersistedApproval(testCase, mission);
 
       // 1-3. Authority taken, then lost before dispatch: no side effect exists.
       const noDispatch = runWorker(testCase, {
         mode: 'execute',
         adapterMode: 'fail_before_dispatch',
         mission,
+        approvalAuthority: prepared.authority,
       });
       assert.equal(missionResultOf(noDispatch).status, 'failed');
       assert.equal(missionResultOf(noDispatch).errors[0]?.code, 'ADAPTER_EXCEPTION');
@@ -483,7 +569,8 @@ describe('durable end-to-end mission proof', () => {
       assert.equal(noDispatch.durableState?.claim?.state, 'unresolved');
       const strandedRun = theExecutionRun(noDispatch.runs);
       assert.deepEqual(eventTypes(strandedRun), [
-        'received', 'claim_acquired', 'adapter_started', 'adapter_threw', 'unresolved',
+        'received', 'approval_resume_requested', 'claim_acquired',
+        'approval_authority_accepted', 'adapter_started', 'adapter_threw', 'unresolved',
       ]);
 
       // 4. A fresh process classifies it as unresolved.
@@ -511,7 +598,8 @@ describe('durable end-to-end mission proof', () => {
 
       const reconciledRun = released.runs.find((run) => run.runId === strandedRun.runId)!;
       assert.deepEqual(eventTypes(reconciledRun), [
-        'received', 'claim_acquired', 'adapter_started', 'adapter_threw', 'unresolved',
+        'received', 'approval_resume_requested', 'claim_acquired',
+        'approval_authority_accepted', 'adapter_started', 'adapter_threw', 'unresolved',
         'reconciliation_started', 'reconciliation_released', 'failed_known',
       ]);
       assert.equal(
@@ -521,7 +609,12 @@ describe('durable end-to-end mission proof', () => {
       );
 
       // 8-9. An explicit corrected retry is a real, single execution.
-      const retry = runWorker(testCase, { mode: 'execute', adapterMode: 'succeed', mission });
+      const retry = runWorker(testCase, {
+        mode: 'execute',
+        adapterMode: 'succeed',
+        mission,
+        approvalAuthority: prepared.authority,
+      });
       const retryResult = missionResultOf(retry);
       assert.equal(retryResult.status, 'succeeded');
       assert.equal(retryResult.idempotency.outcome, 'first_execution');
@@ -531,7 +624,12 @@ describe('durable end-to-end mission proof', () => {
       assert.deepEqual(eventTypes(retryRun), SUCCESSFUL_EXECUTION_CHAIN);
 
       // 10. Replayable after another restart.
-      const finalReplay = runWorker(testCase, { mode: 'execute', adapterMode: 'succeed', mission });
+      const finalReplay = runWorker(testCase, {
+        mode: 'execute',
+        adapterMode: 'succeed',
+        mission,
+        approvalAuthority: prepared.authority,
+      });
       assert.equal(missionResultOf(finalReplay).status, 'duplicate');
       assert.deepEqual(missionResultOf(finalReplay).output, retryResult.output);
       assert.equal(sideEffectCount(testCase), 1, 'final restart replay: side effects remain 1');
@@ -548,12 +646,18 @@ describe('durable end-to-end mission proof', () => {
   });
 
   describe('Proof D — stale or conflicting reconciliation fails closed', () => {
-    it('refuses a second decision made about state that has already moved', () => {
+    it('refuses a second decision made about state that has already moved', async () => {
       const testCase = newCase();
       const missionId = 'mission-e2e-d';
       const mission = makeMission({ missionId, idempotencyKey: 'idem-e2e-d' });
 
-      runWorker(testCase, { mode: 'execute', adapterMode: 'ambiguous', mission });
+      const prepared = await preparePersistedApproval(testCase, mission);
+      runWorker(testCase, {
+        mode: 'execute',
+        adapterMode: 'ambiguous',
+        mission,
+        approvalAuthority: prepared.authority,
+      });
       assert.equal(sideEffectCount(testCase), 1);
 
       // 1. One valid observation token, captured once.
@@ -621,11 +725,13 @@ describe('durable end-to-end mission proof', () => {
       const missionId = 'mission-e2e-e';
       const mission = makeMission({ missionId, idempotencyKey: 'idem-e2e-e' });
       const readyFile = join(testCase.root, 'blocked-ready');
+      const prepared = await preparePersistedApproval(testCase, mission);
 
       const blocked = startWorker(testCase, {
         mode: 'execute',
         adapterMode: 'block',
         mission,
+        approvalAuthority: prepared.authority,
         readyFile,
       });
       try {
@@ -672,7 +778,12 @@ describe('durable end-to-end mission proof', () => {
         assert.equal(notExecutedAttempt.record, null);
 
         // 5. No corrected retry is allowed while authority is held.
-        const retry = runWorker(testCase, { mode: 'execute', adapterMode: 'succeed', mission });
+        const retry = runWorker(testCase, {
+          mode: 'execute',
+          adapterMode: 'succeed',
+          mission,
+          approvalAuthority: prepared.authority,
+        });
         const retryResult = missionResultOf(retry);
         assert.equal(retryResult.status, 'unavailable');
         assert.equal(retryResult.errors[0]?.code, 'RUNTIME_MISSION_CLAIM_ACTIVE');

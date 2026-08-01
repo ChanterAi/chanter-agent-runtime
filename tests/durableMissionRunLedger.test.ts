@@ -37,6 +37,8 @@ import {
   isTerminalMissionRunEvent,
   runStateForMissionRunEvent,
   type RuntimeMissionRun,
+  type RuntimeMissionRunApprovalAuthorityRef,
+  type RuntimeMissionRunClaimRef,
   type RuntimeMissionRunEventType,
   type RuntimeMissionRunLedger,
   type RuntimeMissionRunScope,
@@ -52,6 +54,7 @@ import type {
   DurableRunLedgerWorkerConfig,
   DurableRunLedgerWorkerReport,
 } from './fixtures/durableRunLedgerWorker.js';
+import { createApprovalAuthorityHarness } from './fixtures/approvalAuthorityHarness.js';
 
 const workerPath = fileURLToPath(new URL('./fixtures/durableRunLedgerWorker.js', import.meta.url));
 const testRoot = mkdtempSync(join(tmpdir(), 'chanter-run-ledger-'));
@@ -97,6 +100,27 @@ function eventPath(testCase: TestCase, runId: string, fileName: string): string 
   return join(testCase.stateDir, 'runs', hashRunId(runId), fileName);
 }
 
+function canonicalTestJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  if (Array.isArray(value)) return `[${value.map(canonicalTestJson).join(',')}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, item]) => item !== undefined)
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+    .map(([key, item]) => `${JSON.stringify(key)}:${canonicalTestJson(item)}`);
+  return `{${entries.join(',')}}`;
+}
+
+function rewriteSignedEvent(
+  path: string,
+  mutate: (event: Record<string, unknown>) => void
+): void {
+  const event = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
+  mutate(event);
+  delete event.digest;
+  event.digest = createHash('sha256').update(canonicalTestJson(event)).digest('hex');
+  writeFileSync(path, JSON.stringify(event), 'utf8');
+}
+
 function types(run: RuntimeMissionRun): RuntimeMissionRunEventType[] {
   return run.events.map((event) => event.type);
 }
@@ -123,6 +147,40 @@ const SCOPE: RuntimeMissionRunScope = {
   workspaceId: 'workspace-1',
   accountId: 'account-1',
   provider: 'tiktok',
+};
+
+const APPROVAL_BINDING_HASH = 'b'.repeat(64);
+
+const PENDING_APPROVAL_AUTHORITY: RuntimeMissionRunApprovalAuthorityRef = {
+  checkpointId: 'checkpoint-1',
+  approvalRequestId: 'approval-request-1',
+  manifestHash: 'a'.repeat(64),
+  observationHash: null,
+  bindingHash: null,
+  repositoryId: 'c'.repeat(64),
+  expectedHead: 'd'.repeat(40),
+  evidenceHash: '1'.repeat(64),
+  refusalSignature: null,
+};
+
+const APPROVED_APPROVAL_AUTHORITY: RuntimeMissionRunApprovalAuthorityRef = {
+  ...PENDING_APPROVAL_AUTHORITY,
+  observationHash: 'e'.repeat(64),
+  bindingHash: APPROVAL_BINDING_HASH,
+  evidenceHash: '2'.repeat(64),
+};
+
+const ACCEPTED_APPROVAL_AUTHORITY: RuntimeMissionRunApprovalAuthorityRef = {
+  ...APPROVED_APPROVAL_AUTHORITY,
+  evidenceHash: '3'.repeat(64),
+};
+
+const APPROVAL_CLAIM: RuntimeMissionRunClaimRef = {
+  idempotencyKeyHash: createMissionRunIdempotencyKeyHash('approval-idempotency-key'),
+  payloadHash: 'f'.repeat(64),
+  downstreamOperationType: 'test.durable.write',
+  approvalAuthorityBindingHash: APPROVAL_BINDING_HASH,
+  claimId: 'claim-approval-1',
 };
 
 // ---------------------------------------------------------------------------
@@ -262,7 +320,13 @@ describe('agent run ledger — contract', () => {
   it('derives state and terminality from the event vocabulary', () => {
     assert.equal(runStateForMissionRunEvent('adapter_started'), 'executing');
     assert.equal(runStateForMissionRunEvent('claim_blocked'), 'blocked');
+    assert.equal(runStateForMissionRunEvent('approval_pending'), 'approval_pending');
+    assert.equal(runStateForMissionRunEvent('approval_resume_requested'), 'received');
+    assert.equal(runStateForMissionRunEvent('approval_authority_accepted'), 'claimed');
+    assert.equal(runStateForMissionRunEvent('approval_authority_refused'), 'claimed');
     assert.equal(isTerminalMissionRunEvent('adapter_started'), false);
+    assert.equal(isTerminalMissionRunEvent('approval_pending'), true);
+    assert.equal(isTerminalMissionRunEvent('approval_resume_requested'), false);
     assert.equal(isTerminalMissionRunEvent('unresolved'), true);
     assert.equal(isTerminalMissionRunEvent('completed'), true);
   });
@@ -297,6 +361,31 @@ describe('agent run ledger — contract', () => {
       checkMissionRunTransition(['received'], 'result_persisted') ?? '',
       /Invalid mission run transition/
     );
+    assert.equal(checkMissionRunTransition(['received'], 'approval_pending'), null);
+    assert.match(
+      checkMissionRunTransition(['received', 'approval_pending'], 'approval_resume_requested') ?? '',
+      /terminal/
+    );
+    assert.equal(checkMissionRunTransition(['received'], 'approval_resume_requested'), null);
+    assert.equal(
+      checkMissionRunTransition(
+        ['received', 'approval_resume_requested', 'claim_acquired'],
+        'approval_authority_accepted'
+      ),
+      null
+    );
+    assert.equal(
+      checkMissionRunTransition(
+        [
+          'received',
+          'approval_resume_requested',
+          'claim_acquired',
+          'approval_authority_refused',
+        ],
+        'unresolved'
+      ),
+      null
+    );
   });
 
   it('never persists the raw idempotency key, only a domain-separated digest', () => {
@@ -304,6 +393,511 @@ describe('agent run ledger — contract', () => {
     assert.match(hash, /^[0-9a-f]{64}$/);
     assert.notEqual(hash, createMissionRunIdempotencyKeyHash('idem-key-2'));
     assert.equal(hash, createMissionRunIdempotencyKeyHash('idem-key-1'));
+  });
+});
+
+describe('agent run ledger - persisted approval authority', () => {
+  it('persists a terminal pending checkpoint without treating it as execution', () => {
+    const testCase = newCase();
+    const ledger = createDurableMissionRunLedger({ stateDir: testCase.stateDir });
+    const handle = ledger.beginRun({ missionId: 'mission-approval-pending', scope: SCOPE });
+    handle.record({
+      type: 'approval_pending',
+      approvalAuthority: PENDING_APPROVAL_AUTHORITY,
+    });
+
+    const reopened = createDurableMissionRunLedger({ stateDir: testCase.stateDir });
+    const run = reopened.getRun(handle.runId)!;
+    assert.deepEqual(types(run), ['received', 'approval_pending']);
+    assert.equal(run.state, 'approval_pending');
+    assert.equal(run.terminal, true);
+    assert.equal(run.execution, false);
+    assert.deepEqual(run.events[1]?.approvalAuthority, PENDING_APPROVAL_AUTHORITY);
+    assert.equal(reopened.findExecutionRun('mission-approval-pending'), undefined);
+  });
+
+  it('persists a restart-readable bound resume and counts execution only after claim acquisition', () => {
+    const testCase = newCase();
+    const ledger = createDurableMissionRunLedger({ stateDir: testCase.stateDir });
+    const handle = ledger.beginRun({ missionId: 'mission-approval-accepted', scope: SCOPE });
+    handle.record({
+      type: 'approval_resume_requested',
+      approvalAuthority: APPROVED_APPROVAL_AUTHORITY,
+    });
+    assert.equal(ledger.getRun(handle.runId)?.execution, false);
+    assert.equal(ledger.findExecutionRun('mission-approval-accepted'), undefined);
+
+    handle.record({
+      type: 'claim_acquired',
+      claim: APPROVAL_CLAIM,
+      approvalAuthority: APPROVED_APPROVAL_AUTHORITY,
+    });
+    handle.record({
+      type: 'approval_authority_accepted',
+      claim: APPROVAL_CLAIM,
+      approvalAuthority: ACCEPTED_APPROVAL_AUTHORITY,
+    });
+
+    const reopened = createDurableMissionRunLedger({ stateDir: testCase.stateDir });
+    const run = reopened.getRun(handle.runId)!;
+    assert.deepEqual(types(run), [
+      'received',
+      'approval_resume_requested',
+      'claim_acquired',
+      'approval_authority_accepted',
+    ]);
+    assert.equal(run.state, 'claimed');
+    assert.equal(run.terminal, false);
+    assert.equal(run.execution, true);
+    assert.equal(
+      run.events[2]?.claim?.approvalAuthorityBindingHash,
+      APPROVAL_BINDING_HASH
+    );
+    assert.deepEqual(run.events[3]?.approvalAuthority, ACCEPTED_APPROVAL_AUTHORITY);
+    assert.equal(reopened.findExecutionRun('mission-approval-accepted')?.runId, handle.runId);
+  });
+
+  it('requires accepted authority immediately before a bound adapter start', () => {
+    const testCase = newCase();
+    const ledger = createDurableMissionRunLedger({ stateDir: testCase.stateDir });
+    const orphaned = ledger.beginRun({ missionId: 'mission-approval-orphaned-claim', scope: SCOPE });
+    assert.throws(
+      () => orphaned.record({ type: 'claim_acquired', claim: APPROVAL_CLAIM }),
+      (error: unknown) =>
+        error instanceof RuntimeMissionRunLedgerError
+        && error.code === 'RUNTIME_RUN_LEDGER_INVALID_TRANSITION'
+    );
+
+    const handle = ledger.beginRun({ missionId: 'mission-approval-guard-required', scope: SCOPE });
+    handle.record({
+      type: 'approval_resume_requested',
+      approvalAuthority: APPROVED_APPROVAL_AUTHORITY,
+    });
+    handle.record({ type: 'claim_acquired', claim: APPROVAL_CLAIM });
+    assert.throws(
+      () => handle.record({ type: 'adapter_started', claim: APPROVAL_CLAIM }),
+      (error: unknown) =>
+        error instanceof RuntimeMissionRunLedgerError
+        && error.code === 'RUNTIME_RUN_LEDGER_INVALID_TRANSITION'
+    );
+    for (const approvalAuthority of [
+      { ...ACCEPTED_APPROVAL_AUTHORITY, checkpointId: 'substituted-checkpoint' },
+      { ...ACCEPTED_APPROVAL_AUTHORITY, approvalRequestId: 'substituted-request' },
+      { ...ACCEPTED_APPROVAL_AUTHORITY, manifestHash: '5'.repeat(64) },
+      { ...ACCEPTED_APPROVAL_AUTHORITY, observationHash: '6'.repeat(64) },
+      { ...ACCEPTED_APPROVAL_AUTHORITY, repositoryId: '7'.repeat(64) },
+      { ...ACCEPTED_APPROVAL_AUTHORITY, expectedHead: '8'.repeat(40) },
+    ]) {
+      assert.throws(
+        () => handle.record({
+          type: 'approval_authority_accepted',
+          claim: APPROVAL_CLAIM,
+          approvalAuthority,
+        }),
+        (error: unknown) =>
+          error instanceof RuntimeMissionRunLedgerError
+          && error.code === 'RUNTIME_RUN_LEDGER_INVALID_TRANSITION'
+      );
+    }
+    handle.record({
+      type: 'approval_authority_accepted',
+      claim: APPROVAL_CLAIM,
+      approvalAuthority: ACCEPTED_APPROVAL_AUTHORITY,
+    });
+    handle.record({ type: 'adapter_started', claim: APPROVAL_CLAIM });
+    assert.deepEqual(types(ledger.getRun(handle.runId)!), [
+      'received',
+      'approval_resume_requested',
+      'claim_acquired',
+      'approval_authority_accepted',
+      'adapter_started',
+    ]);
+
+    const nonApprovalClaim: RuntimeMissionRunClaimRef = {
+      ...APPROVAL_CLAIM,
+      approvalAuthorityBindingHash: null,
+      claimId: 'claim-non-approval-1',
+    };
+    const compatible = ledger.beginRun({ missionId: 'mission-non-approval-compatible', scope: SCOPE });
+    compatible.record({ type: 'claim_acquired', claim: nonApprovalClaim });
+    compatible.record({ type: 'adapter_started', claim: nonApprovalClaim });
+    assert.deepEqual(types(ledger.getRun(compatible.runId)!), [
+      'received',
+      'claim_acquired',
+      'adapter_started',
+    ]);
+  });
+
+  it('projects a guard refusal and stops counting authority after exact claim release', () => {
+    const testCase = newCase();
+    const ledger = createDurableMissionRunLedger({ stateDir: testCase.stateDir });
+    const handle = ledger.beginRun({ missionId: 'mission-approval-refused', scope: SCOPE });
+    const refusal = {
+      ...APPROVED_APPROVAL_AUTHORITY,
+      evidenceHash: '4'.repeat(64),
+      refusalSignature: '4'.repeat(64),
+    };
+    handle.record({
+      type: 'approval_resume_requested',
+      approvalAuthority: APPROVED_APPROVAL_AUTHORITY,
+    });
+    handle.record({
+      type: 'claim_acquired',
+      claim: APPROVAL_CLAIM,
+      approvalAuthority: APPROVED_APPROVAL_AUTHORITY,
+    });
+    handle.record({
+      type: 'approval_authority_refused',
+      claim: APPROVAL_CLAIM,
+      approvalAuthority: refusal,
+      detail: { code: 'APPROVAL_HEAD_MISMATCH', message: 'Authority guard refused.' },
+    });
+    handle.record({
+      type: 'refused',
+      claim: APPROVAL_CLAIM,
+      approvalAuthority: refusal,
+    });
+
+    const run = ledger.getRun(handle.runId)!;
+    assert.deepEqual(types(run), [
+      'received',
+      'approval_resume_requested',
+      'claim_acquired',
+      'approval_authority_refused',
+      'refused',
+    ]);
+    assert.equal(run.execution, true, 'history truthfully retains that a claim was acquired');
+    assert.equal(run.state, 'refused');
+    assert.equal(run.events[3]?.approvalAuthority?.refusalSignature, '4'.repeat(64));
+    assert.equal(
+      ledger.findExecutionRun('mission-approval-refused'),
+      undefined,
+      'a refused pre-adapter claim no longer holds execution authority'
+    );
+  });
+
+  it('rejects incomplete or malformed approval projections before publishing them', () => {
+    const testCase = newCase();
+    const ledger = createDurableMissionRunLedger({ stateDir: testCase.stateDir });
+    const handle = ledger.beginRun({ missionId: 'mission-approval-invalid', scope: SCOPE });
+
+    assert.throws(
+      () => handle.record({ type: 'approval_pending' }),
+      (error: unknown) =>
+        error instanceof RuntimeMissionRunLedgerError
+        && error.code === 'RUNTIME_RUN_LEDGER_INVALID_TRANSITION'
+    );
+    assert.throws(
+      () => handle.record({
+        type: 'approval_pending',
+        approvalAuthority: { ...PENDING_APPROVAL_AUTHORITY, repositoryId: 'NOT-A-HASH' },
+      }),
+      (error: unknown) =>
+        error instanceof RuntimeMissionRunLedgerError
+        && error.code === 'RUNTIME_RUN_LEDGER_INVALID_IDENTITY'
+    );
+    assert.deepEqual(types(ledger.getRun(handle.runId)!), ['received']);
+  });
+
+  it('rejects a refusal projection not bound to its exact observation, claim, and evidence', () => {
+    const testCase = newCase();
+    const ledger = createDurableMissionRunLedger({ stateDir: testCase.stateDir });
+    const handle = ledger.beginRun({ missionId: 'mission-approval-refusal-invalid', scope: SCOPE });
+    handle.record({
+      type: 'approval_resume_requested',
+      approvalAuthority: APPROVED_APPROVAL_AUTHORITY,
+    });
+    handle.record({
+      type: 'claim_acquired',
+      claim: APPROVAL_CLAIM,
+      approvalAuthority: APPROVED_APPROVAL_AUTHORITY,
+    });
+    const validRefusal = {
+      ...APPROVED_APPROVAL_AUTHORITY,
+      evidenceHash: '4'.repeat(64),
+      refusalSignature: '4'.repeat(64),
+    };
+    for (const approvalAuthority of [
+      { ...validRefusal, observationHash: null },
+      { ...validRefusal, bindingHash: '8'.repeat(64) },
+      { ...validRefusal, refusalSignature: '9'.repeat(64) },
+      { ...validRefusal, checkpointId: 'substituted-checkpoint' },
+    ]) {
+      assert.throws(
+        () => handle.record({
+          type: 'approval_authority_refused',
+          claim: APPROVAL_CLAIM,
+          approvalAuthority,
+        }),
+        (error: unknown) =>
+          error instanceof RuntimeMissionRunLedgerError
+          && error.code === 'RUNTIME_RUN_LEDGER_INVALID_TRANSITION'
+      );
+    }
+    assert.deepEqual(types(ledger.getRun(handle.runId)!), [
+      'received',
+      'approval_resume_requested',
+      'claim_acquired',
+    ]);
+  });
+
+  it('requires refused and unresolved outcomes to preserve the exact authority-refusal tuple', () => {
+    const testCase = newCase();
+    const ledger = createDurableMissionRunLedger({ stateDir: testCase.stateDir });
+    const handle = ledger.beginRun({ missionId: 'mission-approval-refusal-continuity', scope: SCOPE });
+    const refusal = {
+      ...APPROVED_APPROVAL_AUTHORITY,
+      evidenceHash: '4'.repeat(64),
+      refusalSignature: '4'.repeat(64),
+    };
+    handle.record({
+      type: 'approval_resume_requested',
+      approvalAuthority: APPROVED_APPROVAL_AUTHORITY,
+    });
+    handle.record({ type: 'claim_acquired', claim: APPROVAL_CLAIM });
+    handle.record({
+      type: 'approval_authority_refused',
+      claim: APPROVAL_CLAIM,
+      approvalAuthority: refusal,
+    });
+
+    assert.throws(
+      () => handle.record({ type: 'unresolved' }),
+      (error: unknown) =>
+        error instanceof RuntimeMissionRunLedgerError
+        && error.code === 'RUNTIME_RUN_LEDGER_INVALID_TRANSITION'
+    );
+    assert.throws(
+      () => handle.record({
+        type: 'refused',
+        claim: APPROVAL_CLAIM,
+        approvalAuthority: {
+          ...refusal,
+          checkpointId: 'substituted-checkpoint',
+          evidenceHash: '7'.repeat(64),
+          refusalSignature: '9'.repeat(64),
+        },
+      }),
+      (error: unknown) =>
+        error instanceof RuntimeMissionRunLedgerError
+        && error.code === 'RUNTIME_RUN_LEDGER_INVALID_TRANSITION'
+    );
+    handle.record({
+      type: 'refused',
+      claim: APPROVAL_CLAIM,
+      approvalAuthority: refusal,
+    });
+    assert.equal(ledger.getRun(handle.runId)?.state, 'refused');
+
+    const unresolved = ledger.beginRun({
+      missionId: 'mission-approval-refusal-unresolved-continuity',
+      scope: SCOPE,
+    });
+    unresolved.record({
+      type: 'approval_resume_requested',
+      approvalAuthority: APPROVED_APPROVAL_AUTHORITY,
+    });
+    unresolved.record({ type: 'claim_acquired', claim: APPROVAL_CLAIM });
+    unresolved.record({
+      type: 'approval_authority_refused',
+      claim: APPROVAL_CLAIM,
+      approvalAuthority: refusal,
+    });
+    unresolved.record({
+      type: 'unresolved',
+      claim: APPROVAL_CLAIM,
+      approvalAuthority: refusal,
+    });
+    assert.equal(ledger.getRun(unresolved.runId)?.state, 'unresolved');
+  });
+
+  it('records exact pre-adapter abandon and known-failure claim-retirement conflicts as unresolved', () => {
+    const testCase = newCase();
+    const ledger = createDurableMissionRunLedger({ stateDir: testCase.stateDir });
+
+    const preAdapter = ledger.beginRun({ missionId: 'mission-pre-adapter-abandon', scope: SCOPE });
+    preAdapter.record({
+      type: 'approval_resume_requested',
+      approvalAuthority: APPROVED_APPROVAL_AUTHORITY,
+    });
+    preAdapter.record({ type: 'claim_acquired', claim: APPROVAL_CLAIM });
+    preAdapter.record({
+      type: 'unresolved',
+      claim: APPROVAL_CLAIM,
+      approvalAuthority: APPROVED_APPROVAL_AUTHORITY,
+    });
+    assert.equal(ledger.getRun(preAdapter.runId)?.state, 'unresolved');
+
+    const accepted = ledger.beginRun({ missionId: 'mission-accepted-pre-adapter-abandon', scope: SCOPE });
+    accepted.record({
+      type: 'approval_resume_requested',
+      approvalAuthority: APPROVED_APPROVAL_AUTHORITY,
+    });
+    accepted.record({ type: 'claim_acquired', claim: APPROVAL_CLAIM });
+    accepted.record({
+      type: 'approval_authority_accepted',
+      claim: APPROVAL_CLAIM,
+      approvalAuthority: APPROVED_APPROVAL_AUTHORITY,
+    });
+    accepted.record({
+      type: 'unresolved',
+      claim: APPROVAL_CLAIM,
+      approvalAuthority: APPROVED_APPROVAL_AUTHORITY,
+    });
+    assert.equal(ledger.getRun(accepted.runId)?.state, 'unresolved');
+
+    const nonApprovalClaim = { ...APPROVAL_CLAIM, approvalAuthorityBindingHash: null };
+    const knownFailure = ledger.beginRun({ missionId: 'mission-known-failure-retirement', scope: SCOPE });
+    knownFailure.record({ type: 'claim_acquired', claim: nonApprovalClaim });
+    knownFailure.record({ type: 'adapter_started', claim: nonApprovalClaim });
+    knownFailure.record({ type: 'adapter_returned', claim: nonApprovalClaim });
+    knownFailure.record({ type: 'unresolved', claim: nonApprovalClaim });
+    assert.equal(ledger.getRun(knownFailure.runId)?.state, 'unresolved');
+  });
+
+  it('verifies legacy bytes before normalizing absent approval fields to null', () => {
+    const testCase = newCase();
+    const ledger = createDurableMissionRunLedger({ stateDir: testCase.stateDir });
+    const handle = ledger.beginRun({ missionId: 'mission-ledger-legacy', scope: SCOPE });
+    handle.record({
+      type: 'claim_acquired',
+      claim: { ...APPROVAL_CLAIM, approvalAuthorityBindingHash: null },
+    });
+    const secondEventPath = eventPath(testCase, handle.runId, '000002.json');
+    rewriteSignedEvent(secondEventPath, (event) => {
+      delete event.approvalAuthority;
+      const claim = event.claim as Record<string, unknown>;
+      delete claim.approvalAuthorityBindingHash;
+    });
+
+    const run = createDurableMissionRunLedger({ stateDir: testCase.stateDir }).getRun(handle.runId)!;
+    assert.equal(run.events[1]?.approvalAuthority, null);
+    assert.equal(run.events[1]?.claim?.approvalAuthorityBindingHash, null);
+  });
+
+  it('fails closed on a correctly re-signed but malformed approval authority reference', () => {
+    const testCase = newCase();
+    const ledger = createDurableMissionRunLedger({ stateDir: testCase.stateDir });
+    const handle = ledger.beginRun({ missionId: 'mission-approval-corrupt', scope: SCOPE });
+    handle.record({
+      type: 'approval_pending',
+      approvalAuthority: PENDING_APPROVAL_AUTHORITY,
+    });
+    rewriteSignedEvent(eventPath(testCase, handle.runId, '000002.json'), (event) => {
+      const authority = event.approvalAuthority as Record<string, unknown>;
+      authority.repositoryId = 'not-a-content-derived-repository-id';
+    });
+
+    const reopened = createDurableMissionRunLedger({ stateDir: testCase.stateDir });
+    assert.throws(
+      () => reopened.getRun(handle.runId),
+      (error: unknown) =>
+        error instanceof RuntimeMissionRunLedgerError
+        && error.code === 'RUNTIME_RUN_LEDGER_RECORD_MALFORMED'
+    );
+  });
+
+  it('fails closed on correctly re-signed approval continuity substitutions', () => {
+    const acceptedCase = newCase();
+    const acceptedLedger = createDurableMissionRunLedger({ stateDir: acceptedCase.stateDir });
+    const accepted = acceptedLedger.beginRun({
+      missionId: 'mission-approval-substituted-history',
+      scope: SCOPE,
+    });
+    accepted.record({
+      type: 'approval_resume_requested',
+      approvalAuthority: APPROVED_APPROVAL_AUTHORITY,
+    });
+    accepted.record({ type: 'claim_acquired', claim: APPROVAL_CLAIM });
+    accepted.record({
+      type: 'approval_authority_accepted',
+      claim: APPROVAL_CLAIM,
+      approvalAuthority: ACCEPTED_APPROVAL_AUTHORITY,
+    });
+    rewriteSignedEvent(eventPath(acceptedCase, accepted.runId, '000004.json'), (event) => {
+      const authority = event.approvalAuthority as Record<string, unknown>;
+      authority.checkpointId = 'substituted-checkpoint';
+    });
+    assert.throws(
+      () => createDurableMissionRunLedger({ stateDir: acceptedCase.stateDir }).getRun(accepted.runId),
+      (error: unknown) =>
+        error instanceof RuntimeMissionRunLedgerError
+        && error.code === 'RUNTIME_RUN_LEDGER_RECORD_MALFORMED'
+    );
+
+    const unresolvedCase = newCase();
+    const unresolvedLedger = createDurableMissionRunLedger({ stateDir: unresolvedCase.stateDir });
+    const unresolved = unresolvedLedger.beginRun({
+      missionId: 'mission-approval-unresolved-history',
+      scope: SCOPE,
+    });
+    const refusal = {
+      ...APPROVED_APPROVAL_AUTHORITY,
+      evidenceHash: '4'.repeat(64),
+      refusalSignature: '4'.repeat(64),
+    };
+    unresolved.record({
+      type: 'approval_resume_requested',
+      approvalAuthority: APPROVED_APPROVAL_AUTHORITY,
+    });
+    unresolved.record({ type: 'claim_acquired', claim: APPROVAL_CLAIM });
+    unresolved.record({
+      type: 'approval_authority_refused',
+      claim: APPROVAL_CLAIM,
+      approvalAuthority: refusal,
+    });
+    unresolved.record({
+      type: 'unresolved',
+      claim: APPROVAL_CLAIM,
+      approvalAuthority: refusal,
+    });
+    rewriteSignedEvent(eventPath(unresolvedCase, unresolved.runId, '000005.json'), (event) => {
+      event.claim = null;
+      event.approvalAuthority = null;
+    });
+    assert.throws(
+      () => createDurableMissionRunLedger({ stateDir: unresolvedCase.stateDir }).getRun(unresolved.runId),
+      (error: unknown) =>
+        error instanceof RuntimeMissionRunLedgerError
+        && error.code === 'RUNTIME_RUN_LEDGER_RECORD_MALFORMED'
+    );
+  });
+
+  it('fails closed on a correctly re-signed but impossible persisted transition', () => {
+    const testCase = newCase();
+    const ledger = createDurableMissionRunLedger({ stateDir: testCase.stateDir });
+    const handle = ledger.beginRun({ missionId: 'mission-approval-impossible-history', scope: SCOPE });
+    const refusal = {
+      ...APPROVED_APPROVAL_AUTHORITY,
+      evidenceHash: '4'.repeat(64),
+      refusalSignature: '4'.repeat(64),
+    };
+    handle.record({
+      type: 'approval_resume_requested',
+      approvalAuthority: APPROVED_APPROVAL_AUTHORITY,
+    });
+    handle.record({ type: 'claim_acquired', claim: APPROVAL_CLAIM });
+    handle.record({
+      type: 'approval_authority_refused',
+      claim: APPROVAL_CLAIM,
+      approvalAuthority: refusal,
+    });
+    handle.record({
+      type: 'refused',
+      claim: APPROVAL_CLAIM,
+      approvalAuthority: refusal,
+    });
+    rewriteSignedEvent(eventPath(testCase, handle.runId, '000005.json'), (event) => {
+      event.type = 'adapter_started';
+    });
+
+    const reopened = createDurableMissionRunLedger({ stateDir: testCase.stateDir });
+    assert.throws(
+      () => reopened.getRun(handle.runId),
+      (error: unknown) =>
+        error instanceof RuntimeMissionRunLedgerError
+        && error.code === 'RUNTIME_RUN_LEDGER_RECORD_MALFORMED'
+    );
   });
 });
 
@@ -641,33 +1235,66 @@ describe('agent run ledger — refusals never acquire execution authority', () =
     return { result, calls, ledger };
   }
 
-  it('records approval refusal without a claim, and unblocks the approved retry', async () => {
+  it('records a durable pending checkpoint without a claim, then resumes from bound approval', async () => {
     const testCase = newCase();
     const mission = makeMission({ action: 'test.durable.approve' });
-    const { result, calls, ledger } = await runLocally(testCase, mission);
+    const { adapter, calls } = makeLocalAdapter();
+    const registry = createMissionAdapterRegistry([adapter]);
+    const harness = createApprovalAuthorityHarness(testCase.root);
+    const operationId = 'auto_poster:test.durable.approve';
+    const authority = harness.authorityFor(mission, operationId);
+    const result = await executeMission(mission, {
+      registry,
+      idempotencyStore: harness.store,
+      runLedger: harness.runLedger,
+      approvalAuthority: authority,
+    });
 
     assert.equal(result.status, 'approval_required');
+    assert.equal(result.errors[0]?.code, 'RUNTIME_APPROVAL_OBSERVATION_MISSING');
     assert.equal(calls.length, 0);
-    assert.deepEqual(missionStateFiles(testCase), [], 'a refusal must not consume a claim');
+    assert.equal(
+      missionStateFiles(testCase).some((name) => name.endsWith('.claim')),
+      false,
+      'a pending checkpoint must not consume an execution claim'
+    );
+    assert.equal(
+      missionStateFiles(testCase).filter((name) => name.endsWith('.approval-checkpoint')).length,
+      1,
+      'the immutable checkpoint must survive the pending process boundary'
+    );
 
-    const runs = ledger.listRunsByMission(mission.missionId);
+    const runs = harness.runLedger.listRunsByMission(mission.missionId);
     assert.equal(runs.length, 1);
-    assert.equal(runs[0]!.state, 'refused');
+    assert.equal(runs[0]!.state, 'approval_pending');
+    assert.equal(runs[0]!.terminal, true);
     assert.equal(runs[0]!.execution, false);
-    assert.deepEqual(types(runs[0]!), ['received', 'refused']);
-    assert.equal(runs[0]!.events[1]?.detail?.code, 'APPROVAL_REQUIRED');
-    assert.equal(ledger.findExecutionRun(mission.missionId), undefined);
+    assert.deepEqual(types(runs[0]!), ['received', 'approval_pending']);
+    assert.equal(runs[0]!.events[1]?.approvalAuthority?.checkpointId, authority.checkpointId);
+    const pendingManifestHash = runs[0]!.events[1]?.approvalAuthority?.manifestHash;
+    assert.match(pendingManifestHash ?? '', /^[0-9a-f]{64}$/);
+    assert.equal(harness.runLedger.findExecutionRun(mission.missionId), undefined);
 
-    // The same idempotency key is not consumed, so the approved retry executes.
-    const approved = await runLocally(testCase, {
-      ...mission,
-      approval: { approved: true, approvedBy: 'founder' },
-    });
-    assert.equal(approved.result.status, 'succeeded');
-    assert.equal(approved.calls.length, 1);
-    const after = ledger.listRunsByMission(mission.missionId);
+    // A separately persisted, content-bound observation resumes the exact checkpoint.
+    const approved = await harness.executeApproved(mission, registry, operationId);
+    assert.equal(approved.status, 'succeeded');
+    assert.equal(calls.length, 1);
+    const after = harness.runLedger.listRunsByMission(mission.missionId);
     assert.equal(after.length, 2);
     assert.equal(after.filter((run) => run.execution).length, 1);
+    const execution = after.find((run) => run.execution)!;
+    assert.deepEqual(types(execution), [
+      'received',
+      'approval_resume_requested',
+      'claim_acquired',
+      'approval_authority_accepted',
+      'adapter_started',
+      'adapter_returned',
+      'result_persisted',
+      'completed',
+    ]);
+    assert.equal(execution.events[1]?.approvalAuthority?.manifestHash, pendingManifestHash);
+    assert.match(execution.events[3]?.approvalAuthority?.evidenceHash ?? '', /^[0-9a-f]{64}$/);
   });
 
   it('records a validation refusal and leaves the corrected request executable', async () => {
@@ -1070,7 +1697,7 @@ describe('agent run ledger — integrity and path safety', () => {
     const testCase = newCase();
     seed(testCase);
     const entries = readdirSync(testCase.stateDir).sort();
-    assert.deepEqual(entries, ['missions', 'run-index', 'runs']);
+    assert.deepEqual(entries, ['approval-evidence', 'missions', 'run-index', 'runs']);
   });
 });
 
@@ -1201,7 +1828,7 @@ describe('agent run ledger — compatibility', () => {
 
     assert.deepEqual(
       readdirSync(testCase.stateDir).sort(),
-      ['missions'],
+      ['approval-evidence', 'missions'],
       'no ledger configured must write no run state at all'
     );
   });

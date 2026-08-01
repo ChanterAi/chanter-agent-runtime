@@ -4,7 +4,10 @@
  * schedule-only (never publish) guarantee.
  */
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, describe, it } from 'node:test';
 
 import {
   AUTOPOSTER_ACTIONS,
@@ -17,8 +20,56 @@ import {
   createInMemoryIdempotencyStore,
   createMissionAdapterRegistry,
   executeMission,
+  type RuntimeMissionAdapterRegistry,
   type RuntimeMissionRequest,
 } from '../../src/missions.js';
+import {
+  createApprovalAuthorityHarness,
+  type ApprovalAuthorityHarness,
+} from '../fixtures/approvalAuthorityHarness.js';
+
+const approvalTestRoot = mkdtempSync(join(tmpdir(), 'chanter-autoposter-adapter-approval-'));
+let approvalCaseCounter = 0;
+
+after(() => {
+  rmSync(approvalTestRoot, { recursive: true, force: true });
+});
+
+function newApprovalHarness(): ApprovalAuthorityHarness {
+  return createApprovalAuthorityHarness(
+    join(approvalTestRoot, `case-${++approvalCaseCounter}`)
+  );
+}
+
+function scheduleOperationId(registry: RuntimeMissionAdapterRegistry): string {
+  const operationId = registry
+    .getAdapter('auto_poster')
+    ?.actions.find((spec) => spec.action === AUTOPOSTER_ACTIONS.postSchedule)
+    ?.downstreamOperationType;
+  if (!operationId) throw new Error('AutoPoster schedule operation identity is missing.');
+  return operationId;
+}
+
+async function executeScheduleWithApprovalAuthority(
+  request: RuntimeMissionRequest,
+  registry: RuntimeMissionAdapterRegistry,
+  harness: ApprovalAuthorityHarness,
+  approve: boolean = true
+) {
+  const operationId = scheduleOperationId(registry);
+  if (approve && harness.store.getApprovalCheckpointManifest(request.missionId)) {
+    return harness.executeApproved(request, registry, operationId);
+  }
+
+  const pendingOrRefused = await executeMission(request, {
+    registry,
+    idempotencyStore: harness.store,
+    runLedger: harness.runLedger,
+    approvalAuthority: harness.authorityFor(request, operationId),
+  });
+  if (!approve || pendingOrRefused.status !== 'approval_required') return pendingOrRefused;
+  return harness.executeApproved(request, registry, operationId);
+}
 
 const PRODUCT_NATIVE_IDS = {
   campaignId: 'campaign-native-1',
@@ -151,14 +202,26 @@ function makeRequest(overrides: Partial<RuntimeMissionRequest> = {}): RuntimeMis
   };
 }
 
-async function run(portOverrides: Partial<AutoPosterOperationsPort>, requestOverrides: Partial<RuntimeMissionRequest>) {
+async function run(
+  portOverrides: Partial<AutoPosterOperationsPort>,
+  requestOverrides: Partial<RuntimeMissionRequest>,
+  approvalMode: 'approved' | 'pending' = 'approved'
+) {
   const { port, calls } = makeFakePort(portOverrides);
   const adapter = createAutoPosterMissionAdapter(port);
   const registry = createMissionAdapterRegistry([adapter]);
-  const result = await executeMission(makeRequest(requestOverrides), {
-    registry,
-    idempotencyStore: createInMemoryIdempotencyStore(),
-  });
+  const request = makeRequest(requestOverrides);
+  const result = request.action === AUTOPOSTER_ACTIONS.postSchedule
+    ? await executeScheduleWithApprovalAuthority(
+      request,
+      registry,
+      newApprovalHarness(),
+      approvalMode === 'approved'
+    )
+    : await executeMission(request, {
+      registry,
+      idempotencyStore: createInMemoryIdempotencyStore(),
+    });
   return { result, calls };
 }
 
@@ -336,7 +399,6 @@ describe('autoposter.post.schedule', () => {
     return ({
       action: AUTOPOSTER_ACTIONS.postSchedule,
       idempotencyKey: 'idem-1',
-      approval: { approved: true, approvedBy: 'founder' },
       tenant: { userId: 'owner', ...(inputAccountId !== undefined ? { accountId: inputAccountId } : {}) },
       input: input as RuntimeMissionRequest['input'],
       ...extra,
@@ -591,19 +653,20 @@ describe('autoposter.post.schedule', () => {
   it('isolates one caller key and raw account id across canonical provider scopes', async () => {
     const { port, calls } = makeFakePort();
     const registry = createMissionAdapterRegistry([createAutoPosterMissionAdapter(port)]);
-    const idempotencyStore = createInMemoryIdempotencyStore();
+    const harness = newApprovalHarness();
     const scheduledAt = futureIso();
 
-    const tiktok = await executeMission(
+    const tiktok = await executeScheduleWithApprovalAuthority(
       makeRequest(
         approvedSchedule(
           { accountId: 'shared-channel-id', mediaUrl: 'https://cdn.example.com/tiktok.mp4', scheduledAt },
           { missionId: 'mission-tiktok' }
         )
       ),
-      { registry, idempotencyStore }
+      registry,
+      harness
     );
-    const youtube = await executeMission(
+    const youtube = await executeScheduleWithApprovalAuthority(
       makeRequest(
         approvedSchedule(
           {
@@ -616,9 +679,10 @@ describe('autoposter.post.schedule', () => {
           { missionId: 'mission-youtube' }
         )
       ),
-      { registry, idempotencyStore }
+      registry,
+      harness
     );
-    const exactTiktokReplay = await executeMission(
+    const exactTiktokReplay = await executeScheduleWithApprovalAuthority(
       makeRequest(
         approvedSchedule(
           {
@@ -629,7 +693,8 @@ describe('autoposter.post.schedule', () => {
           { missionId: 'mission-tiktok' }
         )
       ),
-      { registry, idempotencyStore }
+      registry,
+      harness
     );
 
     assert.equal(tiktok.status, 'succeeded');
@@ -648,7 +713,7 @@ describe('autoposter.post.schedule', () => {
   it('validates the exact replay scope before reusing a canonical schedule result', async () => {
     const { port, calls } = makeFakePort();
     const registry = createMissionAdapterRegistry([createAutoPosterMissionAdapter(port)]);
-    const idempotencyStore = createInMemoryIdempotencyStore();
+    const harness = newApprovalHarness();
     const scheduledAt = futureIso();
     const accountId = 'CaseSensitive-OpenId';
     const baseInput = {
@@ -658,13 +723,18 @@ describe('autoposter.post.schedule', () => {
       scheduledAt,
     };
     const baseTenant = { userId: 'owner', workspaceId: 'workspace-a', accountId };
-    const execute = (missionId: string, input: Record<string, unknown>, tenant = baseTenant) => executeMission(
+    const execute = (
+      missionId: string,
+      input: Record<string, unknown>,
+      tenant = baseTenant
+    ) => executeScheduleWithApprovalAuthority(
       makeRequest(approvedSchedule(input, {
         missionId,
         idempotencyKey: 'exact-replay-scope',
         tenant,
       })),
-      { registry, idempotencyStore }
+      registry,
+      harness
     );
 
     const first = await execute('mission-canonical', baseInput);
@@ -742,7 +812,8 @@ describe('autoposter.post.schedule', () => {
         idempotencyKey: 'idem-2',
         tenant: { userId: 'owner', accountId: 'account-a' },
         input: { accountId: 'account-a', mediaUrl: 'https://cdn.example.com/a.mp4', scheduledAt: futureIso() },
-      }
+      },
+      'pending'
     );
     assert.equal(result.status, 'approval_required');
     assert.equal(calls.schedulePost.length, 0);

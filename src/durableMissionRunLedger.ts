@@ -61,7 +61,9 @@ import {
   isTerminalMissionRunEvent,
   runStateForMissionRunEvent,
   type RuntimeMissionRun,
+  type RuntimeMissionRunApprovalAuthorityRef,
   type RuntimeMissionRunBegin,
+  type RuntimeMissionRunClaimRef,
   type RuntimeMissionRunEvent,
   type RuntimeMissionRunEventType,
   type RuntimeMissionRunHandle,
@@ -86,6 +88,9 @@ const MAX_TEXT_LENGTH = 1_024;
 const MAX_IDENTITY_LENGTH = 512;
 
 const EVENT_FILE_PATTERN = /^\d{6}\.json$/;
+
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/;
+const COMMIT_HEX_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
 export type RuntimeMissionRunLedgerErrorCode =
   | 'RUNTIME_RUN_LEDGER_STATE_DIR_INVALID'
@@ -196,6 +201,71 @@ function boundScope(scope: RuntimeMissionRunScope): RuntimeMissionRunScope {
     workspaceId: boundedNullableText(scope.workspaceId),
     accountId: boundedNullableText(scope.accountId),
     provider: boundedNullableText(scope.provider),
+  };
+}
+
+function requireSha256(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !SHA256_HEX_PATTERN.test(value)) {
+    throw new RuntimeMissionRunLedgerError(
+      'RUNTIME_RUN_LEDGER_INVALID_IDENTITY',
+      `${field} must be a 64-character lowercase SHA-256 digest.`
+    );
+  }
+  return value;
+}
+
+function requireCommitHash(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !COMMIT_HEX_PATTERN.test(value)) {
+    throw new RuntimeMissionRunLedgerError(
+      'RUNTIME_RUN_LEDGER_INVALID_IDENTITY',
+      `${field} must be a full lowercase Git object id.`
+    );
+  }
+  return value;
+}
+
+function boundClaimRef(claim: RuntimeMissionRunClaimRef | null): RuntimeMissionRunClaimRef | null {
+  if (claim === null) return null;
+  return {
+    idempotencyKeyHash: requireSha256(claim.idempotencyKeyHash, 'claim.idempotencyKeyHash'),
+    payloadHash: requireSha256(claim.payloadHash, 'claim.payloadHash'),
+    downstreamOperationType: requireIdentity(
+      claim.downstreamOperationType,
+      'claim.downstreamOperationType'
+    ),
+    approvalAuthorityBindingHash: claim.approvalAuthorityBindingHash === null
+      ? null
+      : requireSha256(
+        claim.approvalAuthorityBindingHash,
+        'claim.approvalAuthorityBindingHash'
+      ),
+    claimId: claim.claimId === null ? null : requireIdentity(claim.claimId, 'claim.claimId'),
+  };
+}
+
+function boundApprovalAuthorityRef(
+  authority: RuntimeMissionRunApprovalAuthorityRef | null
+): RuntimeMissionRunApprovalAuthorityRef | null {
+  if (authority === null) return null;
+  return {
+    checkpointId: requireIdentity(authority.checkpointId, 'approvalAuthority.checkpointId'),
+    approvalRequestId: requireIdentity(
+      authority.approvalRequestId,
+      'approvalAuthority.approvalRequestId'
+    ),
+    manifestHash: requireSha256(authority.manifestHash, 'approvalAuthority.manifestHash'),
+    observationHash: authority.observationHash === null
+      ? null
+      : requireSha256(authority.observationHash, 'approvalAuthority.observationHash'),
+    bindingHash: authority.bindingHash === null
+      ? null
+      : requireSha256(authority.bindingHash, 'approvalAuthority.bindingHash'),
+    repositoryId: requireSha256(authority.repositoryId, 'approvalAuthority.repositoryId'),
+    expectedHead: requireCommitHash(authority.expectedHead, 'approvalAuthority.expectedHead'),
+    evidenceHash: requireSha256(authority.evidenceHash, 'approvalAuthority.evidenceHash'),
+    refusalSignature: authority.refusalSignature === null
+      ? null
+      : requireSha256(authority.refusalSignature, 'approvalAuthority.refusalSignature'),
   };
 }
 
@@ -350,15 +420,378 @@ function listDirectory(path: string): string[] {
 // ---------------------------------------------------------------------------
 
 const EVENT_TYPES: ReadonlySet<string> = new Set<RuntimeMissionRunEventType>([
-  'received', 'refused', 'replayed', 'claim_blocked', 'claim_acquired', 'adapter_started',
-  'adapter_returned', 'adapter_threw', 'result_persisted', 'persistence_failed', 'completed',
-  'failed_known', 'unresolved',
+  'received', 'approval_pending', 'approval_resume_requested', 'refused', 'replayed',
+  'claim_blocked', 'claim_acquired', 'approval_authority_accepted',
+  'approval_authority_refused', 'adapter_started', 'adapter_returned', 'adapter_threw',
+  'result_persisted', 'persistence_failed', 'completed', 'failed_known', 'unresolved',
   'reconciliation_started', 'reconciliation_completed', 'reconciliation_released',
   'projection_repaired',
 ]);
 
 function malformed(message: string): never {
   throw new RuntimeMissionRunLedgerError('RUNTIME_RUN_LEDGER_RECORD_MALFORMED', message);
+}
+
+function hasOnlyKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
+  const allowedKeys = new Set(allowed);
+  return Object.keys(value).every((key) => allowedKeys.has(key));
+}
+
+function isPersistedIdentity(value: unknown): value is string {
+  return typeof value === 'string'
+    && value.trim().length > 0
+    && value.length <= MAX_IDENTITY_LENGTH;
+}
+
+/**
+ * Legacy v1 events predate approval-bound claims. Their digest is verified over
+ * the original bytes above, then the missing binding is normalized to null.
+ */
+function decodeClaimRef(value: unknown): RuntimeMissionRunClaimRef | null {
+  if (value === null) return null;
+  if (!isPlainObject(value) || !hasOnlyKeys(value, [
+    'idempotencyKeyHash',
+    'payloadHash',
+    'downstreamOperationType',
+    'approvalAuthorityBindingHash',
+    'claimId',
+  ])) {
+    malformed('Durable run ledger claim reference is malformed.');
+  }
+  const bindingHash = value.approvalAuthorityBindingHash ?? null;
+  if (
+    typeof value.idempotencyKeyHash !== 'string'
+    || !SHA256_HEX_PATTERN.test(value.idempotencyKeyHash)
+    || typeof value.payloadHash !== 'string'
+    || !SHA256_HEX_PATTERN.test(value.payloadHash)
+    || !isPersistedIdentity(value.downstreamOperationType)
+    || (value.claimId !== null && !isPersistedIdentity(value.claimId))
+    || (bindingHash !== null
+      && (typeof bindingHash !== 'string' || !SHA256_HEX_PATTERN.test(bindingHash)))
+  ) {
+    malformed('Durable run ledger claim reference is malformed.');
+  }
+  return {
+    idempotencyKeyHash: value.idempotencyKeyHash,
+    payloadHash: value.payloadHash,
+    downstreamOperationType: value.downstreamOperationType,
+    approvalAuthorityBindingHash: bindingHash,
+    claimId: value.claimId,
+  };
+}
+
+function decodeApprovalAuthorityRef(
+  value: unknown
+): RuntimeMissionRunApprovalAuthorityRef | null {
+  if (value === null || value === undefined) return null;
+  if (!isPlainObject(value) || !hasOnlyKeys(value, [
+    'checkpointId',
+    'approvalRequestId',
+    'manifestHash',
+    'observationHash',
+    'bindingHash',
+    'repositoryId',
+    'expectedHead',
+    'evidenceHash',
+    'refusalSignature',
+  ])) {
+    malformed('Durable run ledger approval authority reference is malformed.');
+  }
+  if (
+    !isPersistedIdentity(value.checkpointId)
+    || !isPersistedIdentity(value.approvalRequestId)
+    || typeof value.manifestHash !== 'string'
+    || !SHA256_HEX_PATTERN.test(value.manifestHash)
+    || (value.observationHash !== null
+      && (typeof value.observationHash !== 'string'
+        || !SHA256_HEX_PATTERN.test(value.observationHash)))
+    || (value.bindingHash !== null
+      && (typeof value.bindingHash !== 'string' || !SHA256_HEX_PATTERN.test(value.bindingHash)))
+    || typeof value.repositoryId !== 'string'
+    || !SHA256_HEX_PATTERN.test(value.repositoryId)
+    || typeof value.expectedHead !== 'string'
+    || !COMMIT_HEX_PATTERN.test(value.expectedHead)
+    || typeof value.evidenceHash !== 'string'
+    || !SHA256_HEX_PATTERN.test(value.evidenceHash)
+    || (value.refusalSignature !== null
+      && (typeof value.refusalSignature !== 'string'
+        || !SHA256_HEX_PATTERN.test(value.refusalSignature)))
+  ) {
+    malformed('Durable run ledger approval authority reference is malformed.');
+  }
+  return {
+    checkpointId: value.checkpointId,
+    approvalRequestId: value.approvalRequestId,
+    manifestHash: value.manifestHash,
+    observationHash: value.observationHash,
+    bindingHash: value.bindingHash,
+    repositoryId: value.repositoryId,
+    expectedHead: value.expectedHead,
+    evidenceHash: value.evidenceHash,
+    refusalSignature: value.refusalSignature,
+  };
+}
+
+function checkApprovalAuthorityEvent(
+  eventType: RuntimeMissionRunEventType,
+  claim: RuntimeMissionRunClaimRef | null,
+  authority: RuntimeMissionRunApprovalAuthorityRef | null
+): string | null {
+  const authorityEvent = eventType === 'approval_pending'
+    || eventType === 'approval_resume_requested'
+    || eventType === 'approval_authority_accepted'
+    || eventType === 'approval_authority_refused';
+  if (authorityEvent && authority === null) {
+    return `Durable run ledger event "${eventType}" has no approval authority reference.`;
+  }
+  if (authority === null) return null;
+
+  if (eventType === 'approval_pending') {
+    if (
+      claim !== null
+      || authority.observationHash !== null
+      || authority.bindingHash !== null
+      || authority.refusalSignature !== null
+    ) {
+      return 'An approval-pending event must not claim or project observed approval authority.';
+    }
+    return null;
+  }
+  if (eventType === 'approval_resume_requested') {
+    if (
+      claim !== null
+      || authority.observationHash === null
+      || authority.bindingHash === null
+      || authority.refusalSignature !== null
+    ) {
+      return 'An approval-resume event must project complete, unclaimed approval authority.';
+    }
+    return null;
+  }
+  if (eventType === 'approval_authority_accepted') {
+    if (
+      claim === null
+      || authority.observationHash === null
+      || authority.bindingHash === null
+      || authority.refusalSignature !== null
+      || claim.approvalAuthorityBindingHash !== authority.bindingHash
+    ) {
+      return 'An accepted approval authority event does not match its durable claim binding.';
+    }
+    return null;
+  }
+  if (eventType === 'approval_authority_refused') {
+    if (
+      claim === null
+      || authority.observationHash === null
+      || authority.bindingHash === null
+      || authority.refusalSignature === null
+      || claim.approvalAuthorityBindingHash !== authority.bindingHash
+      || authority.refusalSignature !== authority.evidenceHash
+    ) {
+      return 'A refused approval authority event must bind its exact claim, observation, and refusal evidence.';
+    }
+    return null;
+  }
+
+  if (
+    claim !== null
+    && authority.bindingHash !== null
+    && claim.approvalAuthorityBindingHash !== authority.bindingHash
+  ) {
+    return 'Durable run ledger claim and approval authority binding hashes disagree.';
+  }
+  return null;
+}
+
+interface RuntimeMissionRunSemanticEvent {
+  type: RuntimeMissionRunEventType;
+  claim: RuntimeMissionRunClaimRef | null;
+  approvalAuthority: RuntimeMissionRunApprovalAuthorityRef | null;
+}
+
+function sameClaimRef(
+  left: RuntimeMissionRunClaimRef | null,
+  right: RuntimeMissionRunClaimRef | null
+): boolean {
+  if (left === null || right === null) return left === right;
+  return left.idempotencyKeyHash === right.idempotencyKeyHash
+    && left.payloadHash === right.payloadHash
+    && left.downstreamOperationType === right.downstreamOperationType
+    && left.approvalAuthorityBindingHash === right.approvalAuthorityBindingHash
+    && left.claimId === right.claimId;
+}
+
+function sameApprovalAuthorityRef(
+  left: RuntimeMissionRunApprovalAuthorityRef | null,
+  right: RuntimeMissionRunApprovalAuthorityRef | null
+): boolean {
+  if (left === null || right === null) return left === right;
+  return left.checkpointId === right.checkpointId
+    && left.approvalRequestId === right.approvalRequestId
+    && left.manifestHash === right.manifestHash
+    && left.observationHash === right.observationHash
+    && left.bindingHash === right.bindingHash
+    && left.repositoryId === right.repositoryId
+    && left.expectedHead === right.expectedHead
+    && left.evidenceHash === right.evidenceHash
+    && left.refusalSignature === right.refusalSignature;
+}
+
+function sameApprovalAuthorityBindingTuple(
+  left: RuntimeMissionRunApprovalAuthorityRef | null,
+  right: RuntimeMissionRunApprovalAuthorityRef | null
+): boolean {
+  if (left === null || right === null) return left === right;
+  return left.checkpointId === right.checkpointId
+    && left.approvalRequestId === right.approvalRequestId
+    && left.manifestHash === right.manifestHash
+    && left.observationHash === right.observationHash
+    && left.bindingHash === right.bindingHash
+    && left.repositoryId === right.repositoryId
+    && left.expectedHead === right.expectedHead;
+}
+
+/**
+ * Enforces the approval invariants that depend on adjacent event content rather
+ * than event vocabulary alone. A non-null claim binding identifies an
+ * approval-bound execution; legacy and genuinely non-approval claims keep the
+ * existing direct claim-to-adapter path.
+ */
+function checkApprovalAuthorityTransition(
+  history: readonly RuntimeMissionRunSemanticEvent[],
+  next: RuntimeMissionRunSemanticEvent
+): string | null {
+  const previous = history[history.length - 1] ?? null;
+  const previousClaimBinding = previous?.claim?.approvalAuthorityBindingHash ?? null;
+  const previousAuthorityBinding = previous?.approvalAuthority?.bindingHash ?? null;
+  const nextClaimBinding = next.claim?.approvalAuthorityBindingHash ?? null;
+  const nextAuthorityBinding = next.approvalAuthority?.bindingHash ?? null;
+
+  if (next.type === 'claim_acquired') {
+    if (previous?.type === 'approval_resume_requested') {
+      if (
+        previousAuthorityBinding === null
+        || nextClaimBinding !== previousAuthorityBinding
+      ) {
+        return 'An approval resume must acquire a claim bound to that exact approval authority.';
+      }
+    } else if (nextClaimBinding !== null || nextAuthorityBinding !== null) {
+      return 'An approval-bound claim must immediately follow its approval resume request.';
+    }
+  }
+
+  if (
+    next.type === 'approval_authority_accepted'
+    || next.type === 'approval_authority_refused'
+  ) {
+    const resume = history[history.length - 2] ?? null;
+    if (
+      previous?.type !== 'claim_acquired'
+      || previous.claim === null
+      || !sameClaimRef(previous.claim, next.claim)
+    ) {
+      return 'An approval authority decision must bind the exact claim acquired immediately before it.';
+    }
+    if (
+      resume?.type !== 'approval_resume_requested'
+      || !sameApprovalAuthorityBindingTuple(
+        resume.approvalAuthority,
+        next.approvalAuthority
+      )
+    ) {
+      return 'An approval authority decision must preserve the exact authority tuple from its resume request.';
+    }
+  }
+
+  if (next.type === 'adapter_started') {
+    const approvalBound = previousClaimBinding !== null
+      || previousAuthorityBinding !== null
+      || nextClaimBinding !== null
+      || nextAuthorityBinding !== null;
+    if (
+      approvalBound
+      && (
+        previous?.type !== 'approval_authority_accepted'
+        || previous.claim === null
+        || !sameClaimRef(previous.claim, next.claim)
+      )
+    ) {
+      return 'An approval-bound adapter start must immediately follow acceptance of the exact claim authority.';
+    }
+  }
+
+  if (next.type === 'unresolved' && previous?.type === 'claim_acquired') {
+    const resume = history[history.length - 2] ?? null;
+    if (previous.claim === null || !sameClaimRef(previous.claim, next.claim)) {
+      return 'A direct claimed-to-unresolved transition must preserve the exact acquired claim.';
+    }
+    if (previousClaimBinding === null) {
+      return next.approvalAuthority === null
+        ? null
+        : 'A nonapproval claimed-to-unresolved transition cannot project approval authority.';
+    }
+    if (
+      resume?.type !== 'approval_resume_requested'
+      || !sameApprovalAuthorityBindingTuple(resume.approvalAuthority, next.approvalAuthority)
+    ) {
+      return 'A direct approval claimed-to-unresolved transition must preserve the exact resume authority.';
+    }
+    if (
+      next.approvalAuthority?.refusalSignature !== null
+      && next.approvalAuthority?.refusalSignature !== undefined
+      && next.approvalAuthority.refusalSignature !== next.approvalAuthority.evidenceHash
+    ) {
+      return 'A direct approval abandon carries an invalid refusal evidence signature.';
+    }
+    return null;
+  }
+
+  if (next.type === 'unresolved' && previous?.type === 'approval_authority_accepted') {
+    if (
+      previous.claim === null
+      || !sameClaimRef(previous.claim, next.claim)
+      || !sameApprovalAuthorityRef(previous.approvalAuthority, next.approvalAuthority)
+    ) {
+      return 'A pre-adapter accepted-to-unresolved transition must preserve the exact accepted claim and authority.';
+    }
+    return null;
+  }
+
+  if (next.type === 'unresolved' && previous?.type === 'adapter_returned') {
+    if (previous.claim === null || !sameClaimRef(previous.claim, next.claim)) {
+      return 'A known adapter failure with unproven claim retirement must preserve the exact execution claim.';
+    }
+    return null;
+  }
+
+  if (next.type === 'refused' || next.type === 'unresolved') {
+    if (previous?.type === 'approval_authority_refused') {
+      if (
+        previous.claim === null
+        || previous.approvalAuthority === null
+        || !sameClaimRef(previous.claim, next.claim)
+        || !sameApprovalAuthorityRef(previous.approvalAuthority, next.approvalAuthority)
+      ) {
+        return 'An approval-refusal outcome must preserve the exact refused claim and authority evidence.';
+      }
+    } else if (next.approvalAuthority?.refusalSignature !== null
+      && next.approvalAuthority?.refusalSignature !== undefined) {
+      return 'A signed approval-refusal outcome must immediately follow its authority-refused event.';
+    }
+  }
+
+  return null;
+}
+
+function semanticEventForTransition(
+  transition: RuntimeMissionRunTransition
+): RuntimeMissionRunSemanticEvent {
+  return {
+    type: transition.type,
+    claim: boundClaimRef(transition.claim ?? null),
+    approvalAuthority: boundApprovalAuthorityRef(transition.approvalAuthority ?? null),
+  };
 }
 
 function decodeEvent(raw: string): RuntimeMissionRunEvent {
@@ -404,7 +837,11 @@ function decodeEvent(raw: string): RuntimeMissionRunEvent {
   ) {
     malformed('Durable run ledger event is not a well-formed transition.');
   }
-  return event;
+  const claim = decodeClaimRef(event.claim);
+  const approvalAuthority = decodeApprovalAuthorityRef(event.approvalAuthority);
+  const authorityReason = checkApprovalAuthorityEvent(event.type, claim, approvalAuthority);
+  if (authorityReason) malformed(authorityReason);
+  return { ...event, claim, approvalAuthority };
 }
 
 // ---------------------------------------------------------------------------
@@ -493,6 +930,8 @@ export function createDurableMissionRunLedger(
     }
 
     const events: RuntimeMissionRunEvent[] = [];
+    const eventTypes: RuntimeMissionRunEventType[] = [];
+    const semanticEvents: RuntimeMissionRunSemanticEvent[] = [];
     for (const [index, fileName] of eventFiles.entries()) {
       const event = readEventAt(runId, fileName);
       // The file was listed a moment ago. Its disappearance is not "no event".
@@ -504,7 +943,21 @@ export function createDurableMissionRunLedger(
       if (index > 0 && event.missionId !== events[0]!.missionId) {
         malformed('Durable run ledger events disagree about their mission.');
       }
+      const transitionReason = checkMissionRunTransition(eventTypes, event.type);
+      if (transitionReason) malformed(transitionReason);
+      const semanticEvent: RuntimeMissionRunSemanticEvent = {
+        type: event.type,
+        claim: event.claim,
+        approvalAuthority: event.approvalAuthority ?? null,
+      };
+      const authorityTransitionReason = checkApprovalAuthorityTransition(
+        semanticEvents,
+        semanticEvent
+      );
+      if (authorityTransitionReason) malformed(authorityTransitionReason);
       events.push(event);
+      eventTypes.push(event.type);
+      semanticEvents.push(semanticEvent);
     }
 
     const first = events[0]!;
@@ -546,8 +999,21 @@ export function createDurableMissionRunLedger(
     missionId: string,
     sequence: number,
     scope: RuntimeMissionRunScope,
-    transition: RuntimeMissionRunTransition
-  ): { eventPath: string; stagedPath: string } {
+    transition: RuntimeMissionRunTransition,
+    semanticEvent = semanticEventForTransition(transition)
+  ): { eventPath: string; stagedPath: string; semanticEvent: RuntimeMissionRunSemanticEvent } {
+    const { claim, approvalAuthority } = semanticEvent;
+    const authorityReason = checkApprovalAuthorityEvent(
+      transition.type,
+      claim,
+      approvalAuthority
+    );
+    if (authorityReason) {
+      throw new RuntimeMissionRunLedgerError(
+        'RUNTIME_RUN_LEDGER_INVALID_TRANSITION',
+        authorityReason
+      );
+    }
     const signed = {
       schemaVersion: RUNTIME_MISSION_RUN_LEDGER_SCHEMA_VERSION,
       runId,
@@ -558,12 +1024,13 @@ export function createDurableMissionRunLedger(
       recordedAt: new Date().toISOString(),
       ownerId,
       scope,
-      claim: transition.claim ?? null,
+      claim,
       detail: transition.detail
         ? { code: boundedText(transition.detail.code), message: boundedText(transition.detail.message) }
         : null,
       result: transition.result ?? null,
       replayedFromRunId: transition.replayedFromRunId ?? null,
+      approvalAuthority,
       reconciliation: transition.reconciliation ?? null,
     };
     const serialized = JSON.stringify({ ...signed, digest: digestOf(signed) });
@@ -587,7 +1054,7 @@ export function createDurableMissionRunLedger(
       removeQuietly(stagedPath);
       throw error;
     }
-    return { eventPath, stagedPath };
+    return { eventPath, stagedPath, semanticEvent };
   }
 
   /**
@@ -599,14 +1066,39 @@ export function createDurableMissionRunLedger(
     runId: string,
     missionId: string,
     scope: RuntimeMissionRunScope,
-    history: RuntimeMissionRunEventType[]
+    history: RuntimeMissionRunSemanticEvent[]
   ): RuntimeMissionRunHandle {
     return {
       runId,
       record(transition: RuntimeMissionRunTransition): void {
-        const reason = checkMissionRunTransition(history, transition.type);
+        const reason = checkMissionRunTransition(
+          history.map((event) => event.type),
+          transition.type
+        );
         if (reason) {
           throw new RuntimeMissionRunLedgerError('RUNTIME_RUN_LEDGER_INVALID_TRANSITION', reason);
+        }
+        const semanticEvent = semanticEventForTransition(transition);
+        const authorityReason = checkApprovalAuthorityEvent(
+          semanticEvent.type,
+          semanticEvent.claim,
+          semanticEvent.approvalAuthority
+        );
+        if (authorityReason) {
+          throw new RuntimeMissionRunLedgerError(
+            'RUNTIME_RUN_LEDGER_INVALID_TRANSITION',
+            authorityReason
+          );
+        }
+        const authorityTransitionReason = checkApprovalAuthorityTransition(
+          history,
+          semanticEvent
+        );
+        if (authorityTransitionReason) {
+          throw new RuntimeMissionRunLedgerError(
+            'RUNTIME_RUN_LEDGER_INVALID_TRANSITION',
+            authorityTransitionReason
+          );
         }
         const sequence = history.length + 1;
         if (sequence > RUNTIME_MISSION_RUN_LEDGER_MAX_EVENTS) {
@@ -615,9 +1107,16 @@ export function createDurableMissionRunLedger(
             `Run ${runId} reached the ${RUNTIME_MISSION_RUN_LEDGER_MAX_EVENTS} event bound.`
           );
         }
-        const published = publishEvent(runId, missionId, sequence, scope, transition);
+        const published = publishEvent(
+          runId,
+          missionId,
+          sequence,
+          scope,
+          transition,
+          semanticEvent
+        );
         removeQuietly(published.stagedPath);
-        history.push(transition.type);
+        history.push(published.semanticEvent);
       },
     };
   }
@@ -627,10 +1126,16 @@ export function createDurableMissionRunLedger(
       const missionId = requireIdentity(input.missionId, 'missionId');
       const scope = boundScope(input.scope);
       const runId = randomUUID();
-      const history: RuntimeMissionRunEventType[] = [];
+      const history: RuntimeMissionRunSemanticEvent[] = [];
 
-      const { stagedPath, eventPath } = publishEvent(runId, missionId, 1, scope, { type: 'received' });
-      history.push('received');
+      const { stagedPath, eventPath, semanticEvent } = publishEvent(
+        runId,
+        missionId,
+        1,
+        scope,
+        { type: 'received' }
+      );
+      history.push(semanticEvent);
       try {
         // The mission index is a *hard link to the run's first event*, so it can
         // never disagree with the run it points at and needs no schema of its
@@ -665,7 +1170,11 @@ export function createDurableMissionRunLedger(
         runId,
         existing.missionId,
         existing.scope,
-        existing.events.map((event) => event.type)
+        existing.events.map((event) => ({
+          type: event.type,
+          claim: event.claim,
+          approvalAuthority: event.approvalAuthority ?? null,
+        }))
       );
     },
 

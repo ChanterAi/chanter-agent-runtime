@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -17,6 +18,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -37,6 +39,7 @@ import {
   type RuntimeMissionRequest,
   type RuntimeMissionResult,
 } from '../src/missions.js';
+import { createApprovalAuthorityHarness } from './fixtures/approvalAuthorityHarness.js';
 import type { DurableMissionWorkerConfig } from './fixtures/durableMissionWorker.js';
 
 const workerPath = fileURLToPath(new URL('./fixtures/durableMissionWorker.js', import.meta.url));
@@ -248,6 +251,112 @@ describe('durable idempotency store — contract', () => {
     const files = stateFiles(testCase);
     assert.equal(files.length, 1, `expected exactly one state file, saw ${files.join(', ')}`);
     assert.match(files[0]!, /^[0-9a-f]{64}\.json$/);
+  });
+
+  it('treats the claim retirement hard-link alias as the same fail-closed authority', async () => {
+    const testCase = newCase();
+    const firstStore = createDurableIdempotencyStore({
+      stateDir: testCase.stateDir,
+      ownerId: 'retirement-owner',
+    });
+    const binding = {
+      missionId: 'mission-retirement-pin',
+      action: 'test.durable.write',
+      workspaceId: 'workspace-1',
+      provider: 'tiktok',
+      accountId: 'account-1',
+      idempotencyKey: 'retirement-key',
+      payloadHash: 'a'.repeat(64),
+      downstreamOperationType: 'auto_poster:test.durable.write',
+      approvalAuthorityBindingHash: null,
+    };
+    const firstClaim = firstStore.claimExecution!(binding);
+    assert.equal(firstClaim.kind, 'claimed');
+    if (firstClaim.kind !== 'claimed') return;
+    const missionsDir = missionsDirOf(testCase);
+    const claimName = readdirSync(missionsDir).find((name) => name.endsWith('.claim'));
+    assert.ok(claimName);
+    const claimPath = join(missionsDir, claimName);
+    const retirementPath = `${claimPath.slice(0, -'.claim'.length)}.claim-retirement`;
+    linkSync(claimPath, retirementPath);
+
+    const duplicateRetirement = firstStore.retireClaim!({
+      missionId: binding.missionId,
+      claimId: firstClaim.claim.claimId,
+      state: 'active',
+    });
+    assert.equal(duplicateRetirement.kind, 'conflict');
+    assert.equal(existsSync(claimPath), true);
+
+    assert.throws(
+      () => firstStore.abandonExecution!(firstClaim.claim, 'must not replace a pinned claim'),
+      (error: unknown) => error instanceof RuntimeDurableStateError
+        && error.code === 'RUNTIME_DURABLE_WRITE_FAILED'
+        && /mutation/.test(error.message),
+      'an unresolved transition must surface exact-pin contention instead of reporting success',
+    );
+    assert.equal(
+      firstStore.inspectDurableState!(binding.missionId).claim?.state,
+      'active',
+      'active-to-unresolved mutation participates in the same exact pin protocol',
+    );
+
+    const contender = createDurableIdempotencyStore({
+      stateDir: testCase.stateDir,
+      ownerId: 'contending-owner',
+    });
+    assert.equal(contender.claimExecution!(binding).kind, 'active_claim');
+
+    // Simulate process loss after the exact old primary was removed but before
+    // its hard-link alias was cleaned up. The old claim must remain visible,
+    // and no replacement claim may be published.
+    unlinkSync(claimPath);
+    const aliasOnlyState = contender.inspectDurableState!(binding.missionId);
+    assert.equal(aliasOnlyState.claim?.claimId, firstClaim.claim.claimId);
+    assert.equal(contender.claimExecution!(binding).kind, 'active_claim');
+    assert.equal(existsSync(claimPath), false);
+
+    // Windows reports ENOENT for link(old-primary, existing-alias) once the
+    // primary name is gone. A peer that is still finishing the exact same
+    // retirement must therefore converge after that alias clears, not poison
+    // the operation with a false conflict.
+    const aliasRemover = spawn(
+      process.execPath,
+      [
+        '-e',
+        "const fs=require('node:fs');setTimeout(()=>fs.unlinkSync(process.argv[1]),50)",
+        retirementPath,
+      ],
+      { stdio: 'ignore' },
+    );
+    const aliasRemoverExit = new Promise<number>((resolveExit, rejectExit) => {
+      aliasRemover.on('exit', (code) => resolveExit(code ?? -1));
+      aliasRemover.on('error', rejectExit);
+    });
+    assert.deepEqual(firstStore.retireClaim!({
+      missionId: binding.missionId,
+      claimId: firstClaim.claim.claimId,
+      state: 'active',
+    }), { kind: 'already_absent' });
+    assert.equal(await aliasRemoverExit, 0);
+
+    const replacement = contender.claimExecution!(binding);
+    assert.equal(replacement.kind, 'claimed');
+    if (replacement.kind === 'claimed') {
+      assert.notEqual(replacement.claim.claimId, firstClaim.claim.claimId);
+    }
+
+    // A split primary/alias pair can only be corruption or an interrupted
+    // mutation. It must never be collapsed into whichever pathname was read
+    // first, because those files identify different authorities.
+    writeFileSync(retirementPath, readFileSync(claimPath));
+    assert.throws(
+      () => contender.inspectDurableState!(binding.missionId),
+      (error: unknown) => error instanceof RuntimeDurableStateError
+        && error.code === 'RUNTIME_DURABLE_RECORD_MALFORMED',
+    );
+    assert.equal(contender.claimExecution!(binding).kind, 'corrupted_state');
+    unlinkSync(retirementPath);
   });
 });
 
@@ -461,19 +570,30 @@ describe('durable idempotency store — interrupted execution', () => {
 // ---------------------------------------------------------------------------
 
 describe('durable idempotency store — failure isolation', () => {
-  it('leaves no durable state when approval is required', async () => {
+  it('persists the approval checkpoint without consuming an execution claim', async () => {
     const testCase = newCase();
-    const store = createDurableIdempotencyStore({ stateDir: testCase.stateDir });
+    const harness = createApprovalAuthorityHarness(join(testCase.root, 'approval-authority'));
     const { adapter, calls } = makeLocalAdapter();
     const registry = createMissionAdapterRegistry([adapter]);
+    const request = makeMission({ action: 'test.durable.approve' });
 
-    const result = await executeMission(
-      makeMission({ action: 'test.durable.approve' }),
-      { registry, idempotencyStore: store }
-    );
+    const result = await executeMission(request, {
+      registry,
+      idempotencyStore: harness.store,
+      runLedger: harness.runLedger,
+      approvalAuthority: harness.authorityFor(
+        request,
+        'auto_poster:test.durable.approve'
+      ),
+    });
     assert.equal(result.status, 'approval_required');
     assert.equal(calls.length, 0);
-    assert.deepEqual(stateFiles(testCase), []);
+    const missionFiles = readdirSync(join(harness.stateDir, 'missions')).sort();
+    assert.equal(missionFiles.length, 1);
+    assert.match(missionFiles[0] ?? '', /\.approval-checkpoint$/u);
+    assert.equal(missionFiles.some((name) => name.endsWith('.claim')), false);
+    assert.equal(missionFiles.some((name) => name.endsWith('.json')), false);
+    assert.equal(readdirSync(join(harness.stateDir, 'approval-evidence')).length, 1);
   });
 
   it('leaves no durable state when the runtime denies the action before the adapter', async () => {
@@ -659,6 +779,7 @@ describe('durable idempotency store — integrity and path safety', () => {
         idempotencyKey: 'idem-key-1',
         payloadHash: 'a'.repeat(64),
         downstreamOperationType: 'auto_poster:test.durable.write',
+        approvalAuthorityBindingHash: null,
       },
       result: { missionId: hostileId, status: 'succeeded' } as unknown as RuntimeMissionResult,
     });

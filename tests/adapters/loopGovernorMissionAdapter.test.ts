@@ -5,7 +5,10 @@
  * executeMission chain (approval gate + idempotency key requirement).
  */
 import assert from 'node:assert/strict';
-import { describe, it } from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, describe, it } from 'node:test';
 
 import {
   LOOP_GOVERNOR_ACTIONS,
@@ -18,12 +21,28 @@ import type {
   LoopGovernorPortFailure,
 } from '../../src/adapters/loopGovernorProcessPort.js';
 import {
-  createInMemoryIdempotencyStore,
   createMissionAdapterRegistry,
   createRuntimeMissionPayloadHash,
   executeMission,
   type RuntimeMissionRequest,
 } from '../../src/missions.js';
+import {
+  createApprovalAuthorityHarness,
+  type ApprovalAuthorityHarness,
+} from '../fixtures/approvalAuthorityHarness.js';
+
+const approvalTestRoot = mkdtempSync(join(tmpdir(), 'chanter-loop-governor-adapter-approval-'));
+let approvalCaseCounter = 0;
+
+after(() => {
+  rmSync(approvalTestRoot, { recursive: true, force: true });
+});
+
+function newApprovalHarness(): ApprovalAuthorityHarness {
+  return createApprovalAuthorityHarness(
+    join(approvalTestRoot, `case-${++approvalCaseCounter}`)
+  );
+}
 
 function makePort(overrides: Partial<LoopGovernorMissionPort> = {}): {
   port: LoopGovernorMissionPort;
@@ -63,7 +82,6 @@ function makeRequest(overrides: Partial<RuntimeMissionRequest> = {}): RuntimeMis
       goal: 'Review one Phase 2C adapter test artifact.',
       scope: 'adapter tests only',
     },
-    approval: { approved: true, approvedBy: 'founder' },
     idempotencyKey: 'phase2c-key-0001',
     ...overrides,
   };
@@ -89,9 +107,19 @@ describe('loop governor mission adapter — executeMission chain', () => {
   it('requires approval before the port is ever reached', async () => {
     const { port, createCalls } = makePort();
     const registry = createMissionAdapterRegistry([createLoopGovernorMissionAdapter(port)]);
+    const harness = newApprovalHarness();
+    const request = makeRequest();
     const result = await executeMission(
-      makeRequest({ approval: undefined }),
-      { registry, idempotencyStore: createInMemoryIdempotencyStore() },
+      request,
+      {
+        registry,
+        idempotencyStore: harness.store,
+        runLedger: harness.runLedger,
+        approvalAuthority: harness.authorityFor(
+          request,
+          LOOP_GOVERNOR_DOWNSTREAM_OPERATION_TYPE
+        ),
+      },
     );
     assert.equal(result.status, 'approval_required');
     assert.equal(createCalls.length, 0);
@@ -100,9 +128,19 @@ describe('loop governor mission adapter — executeMission chain', () => {
   it('requires an idempotency key before the port is ever reached', async () => {
     const { port, createCalls } = makePort();
     const registry = createMissionAdapterRegistry([createLoopGovernorMissionAdapter(port)]);
+    const harness = newApprovalHarness();
+    const request = makeRequest({ idempotencyKey: undefined });
     const result = await executeMission(
-      makeRequest({ idempotencyKey: undefined }),
-      { registry, idempotencyStore: createInMemoryIdempotencyStore() },
+      request,
+      {
+        registry,
+        idempotencyStore: harness.store,
+        runLedger: harness.runLedger,
+        approvalAuthority: harness.authorityFor(
+          request,
+          LOOP_GOVERNOR_DOWNSTREAM_OPERATION_TYPE
+        ),
+      },
     );
     assert.equal(result.status, 'validation_failed');
     assert.equal(result.errors[0]?.code, 'MISSING_IDEMPOTENCY_KEY');
@@ -113,10 +151,11 @@ describe('loop governor mission adapter — executeMission chain', () => {
     const { port, createCalls } = makePort();
     const registry = createMissionAdapterRegistry([createLoopGovernorMissionAdapter(port)]);
     const request = makeRequest();
-    const result = await executeMission(request, {
+    const result = await newApprovalHarness().executeApproved(
+      request,
       registry,
-      idempotencyStore: createInMemoryIdempotencyStore(),
-    });
+      LOOP_GOVERNOR_DOWNSTREAM_OPERATION_TYPE
+    );
     assert.equal(result.status, 'succeeded');
     assert.equal(createCalls.length, 1);
     assert.equal(createCalls[0]!.missionId, request.missionId);
@@ -146,10 +185,11 @@ describe('loop governor mission adapter — executeMission chain', () => {
       },
     });
     const registry = createMissionAdapterRegistry([createLoopGovernorMissionAdapter(port)]);
-    const result = await executeMission(makeRequest(), {
+    const result = await newApprovalHarness().executeApproved(
+      makeRequest(),
       registry,
-      idempotencyStore: createInMemoryIdempotencyStore(),
-    });
+      LOOP_GOVERNOR_DOWNSTREAM_OPERATION_TYPE
+    );
     assert.equal(result.status, 'duplicate');
     const output = result.output as Record<string, unknown>;
     assert.equal((output.loop as Record<string, unknown>).created, false);
@@ -204,9 +244,19 @@ describe('loop governor mission adapter — closed-world input validation', () =
     it(`rejects ${testCase.name} before the port is reached`, async () => {
       const { port, createCalls } = makePort();
       const registry = createMissionAdapterRegistry([createLoopGovernorMissionAdapter(port)]);
+      const harness = newApprovalHarness();
+      const request = makeRequest({ input: testCase.input as RuntimeMissionRequest['input'] });
       const result = await executeMission(
-        makeRequest({ input: testCase.input as RuntimeMissionRequest['input'] }),
-        { registry, idempotencyStore: createInMemoryIdempotencyStore() },
+        request,
+        {
+          registry,
+          idempotencyStore: harness.store,
+          runLedger: harness.runLedger,
+          approvalAuthority: harness.authorityFor(
+            request,
+            LOOP_GOVERNOR_DOWNSTREAM_OPERATION_TYPE
+          ),
+        }
       );
       assert.equal(result.status, 'validation_failed');
       assert.equal(result.errors.some((error) => error.code === testCase.code), true);
@@ -261,10 +311,11 @@ describe('loop governor mission adapter — truthful failure mapping', () => {
         },
       });
       const registry = createMissionAdapterRegistry([createLoopGovernorMissionAdapter(port)]);
-      const result = await executeMission(makeRequest(), {
+      const result = await newApprovalHarness().executeApproved(
+        makeRequest(),
         registry,
-        idempotencyStore: createInMemoryIdempotencyStore(),
-      });
+        LOOP_GOVERNOR_DOWNSTREAM_OPERATION_TYPE
+      );
       assert.equal(result.status, status);
       assert.equal(result.errors[0]?.code, code);
     });

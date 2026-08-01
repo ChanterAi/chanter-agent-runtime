@@ -370,14 +370,20 @@ describe('reconciliation — contract', () => {
       runEventCount: 5,
     };
     const token = createReconciliationObservationToken(base);
-    assert.match(token, /^[0-9a-f]{64}$/);
+    assert.equal(token, 'c67a72459a5d3f0b714a5b77bb97a0c7d35fa14144bed4bac4e0851e09042f26');
     assert.equal(createReconciliationObservationToken({ ...base }), token);
+    assert.equal(
+      createReconciliationObservationToken({ ...base, approvalAuthorityBindingHash: null }),
+      token,
+      'legacy and nonapproval observations retain their exact v1 token'
+    );
     for (const mutated of [
       { ...base, claim: { claimId: 'c2', state: 'unresolved' as const } },
       { ...base, claim: { claimId: 'c1', state: 'active' as const } },
       { ...base, completedResultDigest: 'x'.repeat(64) },
       { ...base, runEventCount: 6 },
       { ...base, executionRunId: 'r2' },
+      { ...base, approvalAuthorityBindingHash: 'a'.repeat(64) },
     ]) {
       assert.notEqual(createReconciliationObservationToken(mutated), token);
     }
@@ -1463,7 +1469,7 @@ describe('reconciliation — compatibility', () => {
     assert.equal(calls.length, 1);
     assert.deepEqual(
       readdirSync(testCase.stateDir).sort(),
-      ['missions', 'run-index', 'runs'],
+      ['approval-evidence', 'missions', 'run-index', 'runs'],
       'no reconciliation state is created until a reconciler is used'
     );
   });

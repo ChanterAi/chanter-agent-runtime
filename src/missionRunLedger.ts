@@ -63,10 +63,14 @@ export function createMissionRunIdempotencyKeyHash(key: string): string {
 /** Ordered lifecycle transitions recorded for one mission run. */
 export type RuntimeMissionRunEventType =
   | 'received'
+  | 'approval_pending'
+  | 'approval_resume_requested'
   | 'refused'
   | 'replayed'
   | 'claim_blocked'
   | 'claim_acquired'
+  | 'approval_authority_accepted'
+  | 'approval_authority_refused'
   | 'adapter_started'
   | 'adapter_returned'
   | 'adapter_threw'
@@ -88,6 +92,7 @@ export type RuntimeMissionRunEventType =
  */
 export type RuntimeMissionRunState =
   | 'received'
+  | 'approval_pending'
   | 'refused'
   | 'replayed'
   | 'blocked'
@@ -119,8 +124,32 @@ export interface RuntimeMissionRunClaimRef {
   idempotencyKeyHash: string;
   payloadHash: string;
   downstreamOperationType: string;
+  /** Null for missions that do not require persisted approval authority. */
+  approvalAuthorityBindingHash: string | null;
   /** Present once durable execution authority was actually acquired. */
   claimId: string | null;
+}
+
+/**
+ * Safe projection of the persisted approval authority used by this run.
+ *
+ * This record is evidence only. The immutable checkpoint and observation,
+ * current repository inspection, and durable mission claim remain the sources
+ * of truth for the execution decision.
+ */
+export interface RuntimeMissionRunApprovalAuthorityRef {
+  checkpointId: string;
+  approvalRequestId: string;
+  manifestHash: string;
+  observationHash: string | null;
+  bindingHash: string | null;
+  /** Content-derived identity of the inspected checkout. */
+  repositoryId: string;
+  expectedHead: string;
+  /** Content hash of the immutable evidence record for this transition. */
+  evidenceHash: string;
+  /** Deterministic refusal signature; null unless an authority guard refused. */
+  refusalSignature: string | null;
 }
 
 /** Bounded, redacted explanation attached to a transition. */
@@ -165,6 +194,11 @@ export interface RuntimeMissionRunEvent {
   /** Set on 'replayed': the execution run whose result was returned instead. */
   replayedFromRunId: string | null;
   /**
+   * Set on persisted-approval transitions. Absent on legacy records so their
+   * original integrity digest remains verifiable before read-time normalization.
+   */
+  approvalAuthority?: RuntimeMissionRunApprovalAuthorityRef | null;
+  /**
    * Set on reconciliation transitions. Absent (rather than null) on events
    * written before reconciliation existed; those digests stay valid because the
    * digest covers exactly the fields the writer stored.
@@ -193,6 +227,7 @@ export interface RuntimeMissionRunTransition {
   detail?: RuntimeMissionRunDetail | null;
   result?: RuntimeMissionRunResultRef | null;
   replayedFromRunId?: string | null;
+  approvalAuthority?: RuntimeMissionRunApprovalAuthorityRef | null;
   reconciliation?: RuntimeMissionRunReconciliationRef | null;
 }
 
@@ -251,10 +286,14 @@ export interface RuntimeMissionRunLedger {
 
 const STATE_BY_EVENT: Readonly<Record<RuntimeMissionRunEventType, RuntimeMissionRunState>> = {
   received: 'received',
+  approval_pending: 'approval_pending',
+  approval_resume_requested: 'received',
   refused: 'refused',
   replayed: 'replayed',
   claim_blocked: 'blocked',
   claim_acquired: 'claimed',
+  approval_authority_accepted: 'claimed',
+  approval_authority_refused: 'claimed',
   adapter_started: 'executing',
   adapter_returned: 'executing',
   adapter_threw: 'executing',
@@ -276,6 +315,7 @@ const STATE_BY_EVENT: Readonly<Record<RuntimeMissionRunEventType, RuntimeMission
  * a decision". That single exception lives in the transition table below.
  */
 const TERMINAL_EVENTS: ReadonlySet<RuntimeMissionRunEventType> = new Set([
+  'approval_pending',
   'refused',
   'replayed',
   'claim_blocked',
@@ -289,6 +329,10 @@ const TERMINAL_EVENTS: ReadonlySet<RuntimeMissionRunEventType> = new Set([
  *
  * `received -> adapter_started` exists for actions that carry no idempotency
  * binding (reads): they never claim and have no durable result to persist.
+ * This event-only table also retains `claim_acquired -> adapter_started` for
+ * non-approval compatibility. The durable ledger's content-aware validation
+ * requires an approval-bound claim to record `approval_authority_accepted`
+ * immediately before adapter entry.
  * `adapter_returned -> completed` is the terminal edge for exactly those runs
  * and is rejected for any run that acquired a claim — a claimed run must reach
  * `result_persisted` first, which is what makes "success is terminal only
@@ -298,15 +342,34 @@ const TERMINAL_EVENTS: ReadonlySet<RuntimeMissionRunEventType> = new Set([
 const ALLOWED_EVENT_TRANSITIONS: Readonly<
   Record<RuntimeMissionRunEventType, readonly RuntimeMissionRunEventType[]>
 > = {
-  received: ['refused', 'replayed', 'claim_blocked', 'claim_acquired', 'adapter_started'],
-  // `claim_acquired -> refused` is the one way authority is given back without
-  // executing: the caller could not record `adapter_started`, so it surrendered
-  // the claim rather than produce a side effect it could not account for. There
-  // is deliberately no such edge out of `adapter_started` — once the adapter has
-  // been entered, no outcome may be reported as "never executed".
-  claim_acquired: ['adapter_started', 'refused', 'projection_repaired'],
+  received: [
+    'approval_pending',
+    'approval_resume_requested',
+    'refused',
+    'replayed',
+    'claim_blocked',
+    'claim_acquired',
+    'adapter_started',
+  ],
+  approval_pending: [],
+  approval_resume_requested: ['refused', 'replayed', 'claim_blocked', 'claim_acquired'],
+  // `claim_acquired -> refused` gives back proven-unexecuted authority.
+  // `claim_acquired -> unresolved` is reserved by durable content validation
+  // for an approval-bound pre-adapter persistence failure whose exact claim was
+  // moved to unresolved. There is deliberately no refused edge out of
+  // `adapter_started` — once entered, no outcome is "never executed".
+  claim_acquired: [
+    'approval_authority_accepted',
+    'approval_authority_refused',
+    'adapter_started',
+    'refused',
+    'unresolved',
+    'projection_repaired',
+  ],
+  approval_authority_accepted: ['adapter_started', 'refused', 'unresolved'],
+  approval_authority_refused: ['refused', 'unresolved'],
   adapter_started: ['adapter_returned', 'adapter_threw'],
-  adapter_returned: ['result_persisted', 'persistence_failed', 'failed_known', 'completed'],
+  adapter_returned: ['result_persisted', 'persistence_failed', 'failed_known', 'completed', 'unresolved'],
   adapter_threw: ['unresolved'],
   result_persisted: ['completed', 'projection_repaired'],
   persistence_failed: ['unresolved'],
