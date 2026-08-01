@@ -29,7 +29,13 @@ Revision history of this artifact, so no reader is misled by a superseded claim:
   (`feat(runtime): bind approval handoff to current head`)
 - Artifact commit: `a88d9a8d4f51bc2b6eea31feab49875349f0e647`
 - **Approval-expiry task — starting HEAD:** `a88d9a8d4f51bc2b6eea31feab49875349f0e647`
-- **Approval-expiry task — ending HEAD:** `28d45d443a0be1063e83c8ef5c6919827ec01b12`
+- **Approval-expiry task — implementation commit:** `28d45d443a0be1063e83c8ef5c6919827ec01b12`
+  (`feat(runtime): fail closed on expired approval authority`) — this is the final **code**
+  state of the task; every validation result below was measured at this tree.
+- **Approval-expiry task — ending branch HEAD:** the `docs(runtime): record approval expiry
+  commit sha in result artifact` commits that follow `28d45d4`. They change only this
+  artifact, never source or tests, because a file cannot contain the hash of the commit that
+  writes it.
 - Push status: **nothing pushed**
 
 ## Does the Prerequisite Now Earn PASS?
