@@ -287,11 +287,33 @@ export {
   createRuntimeApprovalObservation,
   assertRuntimeApprovalObservationMatchesManifest,
   isRuntimeApprovalObservationExpired,
+  attachRuntimeApprovalAuthenticity,
   createApprovalAuthorityBindingHash,
   decodeRuntimeApprovalAuthorityEvidence,
   createRuntimeApprovalAuthorityEvidence,
   inspectRuntimeApprovalRepository,
 } from './approvalCheckpointAuthority.js';
+
+// ── Cross-repository approval issuer authenticity (P0) ──
+export type {
+  ApprovalAuthenticityRefusalCode,
+  RuntimeApprovalAuthenticity,
+  RuntimeApprovalTrustedKey,
+  RuntimeApprovalTrustedIssuer,
+  RuntimeApprovalAuthenticityDecision,
+  RuntimeApprovalAuthenticatedObservationView,
+  RuntimeApprovalTrustStore,
+} from './approvalIssuerAuthenticity.js';
+export {
+  APPROVAL_AUTHENTICITY_SCHEME_ED25519,
+  APPROVAL_AUTHENTICITY_SIGNING_DOMAIN,
+  APPROVAL_AUTHENTICITY_LIMITS,
+  RuntimeApprovalAuthenticityConfigurationError,
+  approvalAuthenticitySigningMaterial,
+  normalizeRuntimeApprovalAuthenticity,
+  createRuntimeApprovalTrustStore,
+} from './approvalIssuerAuthenticity.js';
+
 export {
   createDurableMissionRunLedger,
   RuntimeMissionRunLedgerError,

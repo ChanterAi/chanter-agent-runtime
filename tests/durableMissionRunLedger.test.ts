@@ -1247,6 +1247,7 @@ describe('agent run ledger — refusals never acquire execution authority', () =
       registry,
       idempotencyStore: harness.store,
       runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: authority,
     });
 

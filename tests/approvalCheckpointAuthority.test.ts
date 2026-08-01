@@ -56,6 +56,12 @@ import type {
   ApprovalAuthorityWorkerConfig,
   ApprovalAuthorityWorkerResultReport,
 } from './fixtures/approvalAuthorityWorker.js';
+import {
+  createTestApprovalIssuer,
+  signTestObservation,
+  testTrustedIssuerConfig,
+} from './fixtures/approvalIssuerFixture.js';
+import type { RuntimeApprovalTrustedIssuer } from '../src/approvalIssuerAuthenticity.js';
 
 const testRoot = mkdtempSync(join(tmpdir(), 'chanter-approval-authority-'));
 let caseCounter = 0;
@@ -149,21 +155,29 @@ function fingerprintTree(root: string): string {
 
 let workerCounter = 0;
 
+/** Trusted issuers default to this process's shared test issuer. */
+type WorkerConfigInput =
+  Omit<ApprovalAuthorityWorkerConfig, 'resultFile' | 'trustedIssuers'>
+  & { trustedIssuers?: readonly RuntimeApprovalTrustedIssuer[] };
+
 function writeWorkerConfig(
   root: string,
-  config: Omit<ApprovalAuthorityWorkerConfig, 'resultFile'>
+  config: WorkerConfigInput
 ): { configPath: string; resultFile: string } {
   mkdirSync(root, { recursive: true });
   const id = ++workerCounter;
   const configPath = join(root, `worker-${id}.json`);
   const resultFile = join(root, `worker-result-${id}.json`);
-  writeFileSync(configPath, JSON.stringify({ ...config, resultFile }), 'utf8');
+  // Only the public half crosses the process boundary.
+  const trustedIssuers = config.trustedIssuers
+    ?? [testTrustedIssuerConfig(createTestApprovalIssuer(), ['policy:test.approval.write:v1'])];
+  writeFileSync(configPath, JSON.stringify({ ...config, trustedIssuers, resultFile }), 'utf8');
   return { configPath, resultFile };
 }
 
 function runWorker(
   root: string,
-  config: Omit<ApprovalAuthorityWorkerConfig, 'resultFile'>
+  config: WorkerConfigInput
 ): { status: number | null; report: ApprovalAuthorityWorkerResultReport | Record<string, unknown> } {
   const { configPath, resultFile } = writeWorkerConfig(root, config);
   const outcome = spawnSync(process.execPath, [workerPath, configPath], {
@@ -178,7 +192,7 @@ function runWorker(
 
 function spawnWorker(
   root: string,
-  config: Omit<ApprovalAuthorityWorkerConfig, 'resultFile'>
+  config: WorkerConfigInput
 ): { ready: string | undefined; resultFile: string; done: Promise<number | null> } {
   const { configPath, resultFile } = writeWorkerConfig(root, config);
   const child = spawn(process.execPath, [workerPath, configPath], {
@@ -725,12 +739,14 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
       registry,
       idempotencyStore: harness.store,
       runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: authority,
     });
     const second = await executeMission(request, {
       registry,
       idempotencyStore: harness.store,
       runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: authority,
     });
 
@@ -785,6 +801,7 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
       idempotencyStore: reconstructedStore,
       runLedger: reconstructedLedger,
       approvalAuthority: authority,
+      approvalTrustStore: harness.trustStore,
     });
 
     assert.equal(result.status, 'succeeded');
@@ -1024,7 +1041,7 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
     assert.equal((pending.report as ApprovalAuthorityWorkerResultReport).result.status, 'approval_required');
     const manifest = harness.store.getApprovalCheckpointManifest(request.missionId);
     assert.ok(manifest);
-    const observation = createRuntimeApprovalObservation({
+    const observation = signTestObservation(createRuntimeApprovalObservation({
       approvalRequestId: manifest.approvalRequestId,
       checkpointId: manifest.checkpointId,
       missionId: manifest.missionId,
@@ -1040,7 +1057,7 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
       evidenceReferences: baseAuthority.evidenceReferences,
       checkpointManifestHash: manifest.manifestHash,
       observedAt: '2026-08-01T00:00:30.000Z',
-    });
+    }));
     const exactAuthority = {
       ...baseAuthority,
       manifestHash: manifest.manifestHash,
@@ -1181,6 +1198,7 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
       registry,
       idempotencyStore: harness.store,
       runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: authority,
     });
 
@@ -1209,6 +1227,7 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
 
     const result = await executeMission(request, {
       registry, idempotencyStore: harness.store, runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: authority,
     });
     assert.equal(result.errors[0]?.code, 'RUNTIME_REPOSITORY_HEAD_MISMATCH');
@@ -1225,6 +1244,7 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
     writeFileSync(join(harness.repositoryRoot, 'authority.txt'), 'modified\n', 'utf8');
     const tracked = await executeMission(trackedRequest, {
       registry, idempotencyStore: harness.store, runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: trackedAuthority,
     });
     assert.equal(tracked.errors[0]?.code, 'RUNTIME_REPOSITORY_TRACKED_DIRTY');
@@ -1236,6 +1256,7 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
     writeFileSync(join(harness.repositoryRoot, 'untracked.txt'), 'untracked\n', 'utf8');
     const untracked = await executeMission(untrackedRequest, {
       registry, idempotencyStore: harness.store, runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: untrackedAuthority,
     });
     assert.equal(untracked.errors[0]?.code, 'RUNTIME_REPOSITORY_UNTRACKED_DIRTY');
@@ -1244,6 +1265,7 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
 
     const retried = await executeMission(untrackedRequest, {
       registry, idempotencyStore: harness.store, runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: untrackedAuthority,
     });
     assert.equal(retried.status, 'succeeded');
@@ -1268,6 +1290,7 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
       registry,
       idempotencyStore: harness.store,
       runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: authority,
     });
 
@@ -1313,6 +1336,7 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
       idempotencyStore: harness.store,
       runLedger: failingLedger,
       approvalAuthority: authority,
+      approvalTrustStore: harness.trustStore,
     });
 
     assert.equal(result.errors[0]?.code, 'RUNTIME_RUN_LEDGER_UNAVAILABLE');
@@ -1340,6 +1364,7 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
       registry,
       idempotencyStore: harness.store,
       runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: authority,
     });
 
@@ -1374,6 +1399,7 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
       registry,
       idempotencyStore: harness.store,
       runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: authority,
     });
 
@@ -1398,6 +1424,7 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
 
     const result = await executeMission(request, {
       registry, idempotencyStore: harness.store, runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: authority,
     });
     assert.equal(result.errors[0]?.code, 'RUNTIME_APPROVAL_REPOSITORY_MISMATCH');
@@ -1413,6 +1440,7 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
     const authority = await harness.approve(request, registry, 'approval-test:write');
     const result = await executeMission(request, {
       registry, idempotencyStore: harness.store, runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: { ...authority, observationHash: 'f'.repeat(64) },
     });
     assert.equal(result.errors[0]?.code, 'RUNTIME_APPROVAL_AUTHORITY_BINDING_MISMATCH');
@@ -1436,6 +1464,7 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
       registry,
       idempotencyStore: harness.store,
       runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: approvedAuthority,
     });
 
@@ -1511,6 +1540,7 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
         registry,
         idempotencyStore: harness.store,
         runLedger: harness.runLedger,
+        approvalTrustStore: harness.trustStore,
         approvalAuthority: testCase.authority,
       });
       assert.equal(result.status, 'validation_failed', testCase.name);
@@ -1536,6 +1566,7 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
 
     const result = await executeMission(request, {
       registry, idempotencyStore: harness.store, runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: authority,
     });
     assert.equal(result.errors[0]?.code, 'RUNTIME_APPROVAL_MANIFEST_HASH_MISMATCH');
@@ -1556,6 +1587,7 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
 
     const result = await executeMission(request, {
       registry, idempotencyStore: harness.store, runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: authority,
     });
     assert.equal(result.status, 'failed');
@@ -1578,14 +1610,14 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
       evidenceReferences: _evidenceReferences,
       ...observationDraft
     } = observation;
-    const mutatedObservation = createRuntimeApprovalObservation({
+    const mutatedObservation = signTestObservation(createRuntimeApprovalObservation({
       ...observationDraft,
       evidenceReferences: [{
         evidenceId: 'handoff-evidence-v1',
         kind: 'artifact',
         sha256: 'c'.repeat(64),
       }],
-    });
+    }));
     assert.notEqual(mutatedObservation.observationHash, originalObservationHash);
     writeFileSync(
       missionStateFile(harness.stateDir, '.approval-observation'),
@@ -1595,6 +1627,7 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
 
     const result = await executeMission(request, {
       registry, idempotencyStore: harness.store, runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: authority,
     });
     assert.equal(result.status, 'validation_failed');
@@ -1611,12 +1644,13 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
     const baseAuthority = harness.authorityFor(request, 'approval-test:write');
     const pending = await executeMission(request, {
       registry, idempotencyStore: harness.store, runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: baseAuthority,
     });
     assert.equal(pending.status, 'approval_required');
     const manifest = harness.store.getApprovalCheckpointManifest(request.missionId);
     assert.ok(manifest);
-    const rejectedObservation = createRuntimeApprovalObservation({
+    const rejectedObservation = signTestObservation(createRuntimeApprovalObservation({
       approvalRequestId: manifest.approvalRequestId,
       checkpointId: manifest.checkpointId,
       missionId: manifest.missionId,
@@ -1632,20 +1666,21 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
       evidenceReferences: baseAuthority.evidenceReferences,
       checkpointManifestHash: manifest.manifestHash,
       observedAt: '2026-08-01T00:01:00.000Z',
-    });
+    }));
     assert.equal(harness.store.persistApprovalObservation(rejectedObservation).status, 'published');
     assert.equal(harness.store.persistApprovalObservation(rejectedObservation).status, 'replayed');
-    const approvedConflict = createRuntimeApprovalObservation({
+    const approvedConflict = signTestObservation(createRuntimeApprovalObservation({
       ...rejectedObservation,
       status: 'approved',
       approverId: 'different-approver',
       note: 'This conflicting observation must not replace rejection.',
       observedAt: '2026-08-01T00:02:00.000Z',
-    });
+    }));
     assert.equal(harness.store.persistApprovalObservation(approvedConflict).status, 'conflict');
 
     const result = await executeMission(request, {
       registry, idempotencyStore: harness.store, runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: {
         ...baseAuthority,
         manifestHash: manifest.manifestHash,
@@ -1939,6 +1974,7 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
       registry,
       idempotencyStore: createInMemoryIdempotencyStore(),
       runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: authority,
     });
     assert.equal(inMemory.errors[0]?.code, 'RUNTIME_APPROVAL_DURABLE_STORE_REQUIRED');
@@ -1959,6 +1995,7 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
       registry,
       idempotencyStore: nonClaimStore,
       runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: authority,
     });
     assert.equal(nonClaim.errors[0]?.code, 'RUNTIME_APPROVAL_CLAIM_STORE_REQUIRED');
@@ -1975,6 +2012,7 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
       registry,
       idempotencyStore: harness.store,
       runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: harness.authorityFor(missingKeyRequest, 'approval-test:write'),
     });
     assert.equal(missingKey.errors[0]?.code, 'MISSING_IDEMPOTENCY_KEY');

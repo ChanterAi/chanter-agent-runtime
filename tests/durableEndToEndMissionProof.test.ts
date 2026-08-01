@@ -56,6 +56,10 @@ import {
 } from '../src/missions.js';
 import type { JsonValue } from '../src/types.js';
 import { createApprovalAuthorityHarness } from './fixtures/approvalAuthorityHarness.js';
+import {
+  createTestApprovalIssuer,
+  testTrustedIssuerConfig,
+} from './fixtures/approvalIssuerFixture.js';
 import type {
   DurableMissionProofReport,
   DurableMissionProofWorkerConfig,
@@ -240,6 +244,11 @@ function writeWorkerConfig(testCase: TestCase, config: WorkerConfig): { configPa
     ...config,
     stateDir: testCase.stateDir,
     effectsDir: testCase.effectsDir,
+    // Only the public half of this process's shared test issuer crosses into
+    // the child, so the worker can verify but never issue.
+    trustedIssuers: [
+      testTrustedIssuerConfig(createTestApprovalIssuer(), [`policy:${PROOF_ACTION}:v1`]),
+    ],
     resultFile,
   };
   writeFileSync(configPath, JSON.stringify(full), 'utf8');

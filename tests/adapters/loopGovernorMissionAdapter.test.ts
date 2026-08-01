@@ -115,6 +115,7 @@ describe('loop governor mission adapter — executeMission chain', () => {
         registry,
         idempotencyStore: harness.store,
         runLedger: harness.runLedger,
+        approvalTrustStore: harness.trustStore,
         approvalAuthority: harness.authorityFor(
           request,
           LOOP_GOVERNOR_DOWNSTREAM_OPERATION_TYPE
@@ -136,6 +137,7 @@ describe('loop governor mission adapter — executeMission chain', () => {
         registry,
         idempotencyStore: harness.store,
         runLedger: harness.runLedger,
+        approvalTrustStore: harness.trustStore,
         approvalAuthority: harness.authorityFor(
           request,
           LOOP_GOVERNOR_DOWNSTREAM_OPERATION_TYPE
@@ -252,6 +254,7 @@ describe('loop governor mission adapter — closed-world input validation', () =
           registry,
           idempotencyStore: harness.store,
           runLedger: harness.runLedger,
+          approvalTrustStore: harness.trustStore,
           approvalAuthority: harness.authorityFor(
             request,
             LOOP_GOVERNOR_DOWNSTREAM_OPERATION_TYPE

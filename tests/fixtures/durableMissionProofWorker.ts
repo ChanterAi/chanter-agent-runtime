@@ -36,6 +36,10 @@ import type {
 } from '../../src/missionReconciliation.js';
 import type { RuntimeMissionRun } from '../../src/missionRunLedger.js';
 import {
+  createRuntimeApprovalTrustStore,
+  type RuntimeApprovalTrustedIssuer,
+} from '../../src/approvalIssuerAuthenticity.js';
+import {
   createMissionAdapterRegistry,
   executeMission,
   type RuntimeMissionAdapter,
@@ -73,6 +77,8 @@ export interface DurableMissionProofWorkerConfig {
   adapterMode?: DurableMissionProofAdapterMode;
   /** Exact persisted checkpoint/observation authority for approval-gated execution. */
   approvalAuthority?: RuntimeMissionApprovalAuthorityInput;
+  /** Public trusted-issuer material; the signing key never crosses this boundary. */
+  trustedIssuers?: readonly RuntimeApprovalTrustedIssuer[];
   /** `reconcile` mode: everything but the observation token, which may be read live. */
   decision?: Omit<RuntimeReconciliationDecision, 'observationToken'> & { observationToken?: string };
   /** When true, the worker reads the current candidate token instead of the supplied one. */
@@ -191,6 +197,9 @@ async function main(): Promise<void> {
       idempotencyStore: store,
       runLedger: ledger,
       approvalAuthority: config.approvalAuthority,
+      ...(config.trustedIssuers
+        ? { approvalTrustStore: createRuntimeApprovalTrustStore(config.trustedIssuers) }
+        : {}),
     });
   } else if (config.mode === 'reconcile') {
     const supplied = config.decision!;

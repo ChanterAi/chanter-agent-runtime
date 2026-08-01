@@ -4,10 +4,17 @@ import { join } from 'node:path';
 
 import {
   APPROVAL_CLEAN_STATE_POLICY,
+  attachRuntimeApprovalAuthenticity,
   createRuntimeApprovalObservation,
   inspectRuntimeApprovalRepository,
   type RuntimeApprovalEvidenceReference,
 } from '../../src/approvalCheckpointAuthority.js';
+import type { RuntimeApprovalTrustStore } from '../../src/approvalIssuerAuthenticity.js';
+import {
+  createTestApprovalIssuer,
+  createTestTrustStoreForAnyPolicy,
+  type TestApprovalIssuer,
+} from './approvalIssuerFixture.js';
 import { createDurableIdempotencyStore } from '../../src/durableIdempotencyStore.js';
 import { createDurableMissionRunLedger } from '../../src/durableMissionRunLedger.js';
 import {
@@ -26,6 +33,10 @@ export const HARNESS_OBSERVED_AT = '2026-08-01T00:00:00.000Z';
 export interface ApprovalAuthorityHarnessOptions {
   /** Injected into every executeMission call this harness makes. */
   clock?: TemporalClock;
+  /** Overrides the disposable issuer, so unknown-issuer proofs can sign for real. */
+  issuer?: TestApprovalIssuer;
+  /** Overrides the trust store, so unknown-issuer/key proofs can withhold trust. */
+  trustStore?: RuntimeApprovalTrustStore;
   /** Bounds the approval the harness publishes; absent means unbounded. */
   approvalExpiresAt?: string;
   /** Extra options merged into the guarded resume call. */
@@ -35,6 +46,8 @@ export interface ApprovalAuthorityHarnessOptions {
 export interface ApprovalAuthorityHarness {
   repositoryRoot: string;
   stateDir: string;
+  issuer: TestApprovalIssuer;
+  trustStore: RuntimeApprovalTrustStore;
   store: ReturnType<typeof createDurableIdempotencyStore>;
   runLedger: ReturnType<typeof createDurableMissionRunLedger>;
   authorityFor(
@@ -94,6 +107,10 @@ export function createApprovalAuthorityHarness(
   initializeApprovalTestRepository(repositoryRoot);
   const store = createDurableIdempotencyStore({ stateDir, ownerId: 'approval-test-owner' });
   const runLedger = createDurableMissionRunLedger({ stateDir, ownerId: 'approval-test-owner' });
+  const issuer = harnessOptions.issuer ?? createTestApprovalIssuer();
+  // Fixtures authorize every policy id this harness mints, so scope proofs stay
+  // explicit rather than accidental.
+  const trustStore = harnessOptions.trustStore ?? createTestTrustStoreForAnyPolicy([issuer]);
 
   const authorityFor = (
     request: RuntimeMissionRequest,
@@ -130,6 +147,7 @@ export function createApprovalAuthorityHarness(
         idempotencyStore: store,
         runLedger,
         approvalAuthority: authority,
+        approvalTrustStore: trustStore,
         ...(harnessOptions.clock ? { clock: harnessOptions.clock } : {}),
       });
       if (pending.status !== 'approval_required') {
@@ -160,6 +178,12 @@ export function createApprovalAuthorityHarness(
           ? {}
           : { approvalExpiresAt: harnessOptions.approvalExpiresAt }),
       });
+      // Signed exactly the way Operator signs: over the finished
+      // `observationHash`, which transitively binds every semantic field.
+      observation = attachRuntimeApprovalAuthenticity(
+        observation,
+        issuer.authenticityFor(observation.observationHash),
+      );
       const published = store.persistApprovalObservation(observation);
       if (published.status === 'conflict') throw new Error('Approval observation publication conflicted.');
       observation = published.value;
@@ -184,11 +208,12 @@ export function createApprovalAuthorityHarness(
       idempotencyStore: store,
       runLedger,
       approvalAuthority: authority,
+      approvalTrustStore: trustStore,
       ...(harnessOptions.clock ? { clock: harnessOptions.clock } : {}),
       ...harnessOptions.executeOverrides,
     };
     return executeMission(request, options);
   };
 
-  return { repositoryRoot, stateDir, store, runLedger, authorityFor, approve, executeApproved };
+  return { repositoryRoot, stateDir, issuer, trustStore, store, runLedger, authorityFor, approve, executeApproved };
 }

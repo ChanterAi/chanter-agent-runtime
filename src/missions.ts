@@ -65,6 +65,7 @@ import {
   type RuntimeApprovalEvidenceReference,
   type RuntimeApprovalObservation,
 } from './approvalCheckpointAuthority.js';
+import type { RuntimeApprovalTrustStore } from './approvalIssuerAuthenticity.js';
 import { SystemTemporalClock, type TemporalClock } from './temporalAuthority.js';
 
 // ---------------------------------------------------------------------------
@@ -541,6 +542,12 @@ export interface ExecuteMissionOptions {
   runLedger?: RuntimeMissionRunLedger;
   /** Required persisted checkpoint identity for every approval-required action. */
   approvalAuthority?: RuntimeMissionApprovalAuthorityInput;
+  /**
+   * Trusted approval issuers. Required for every approval-required action:
+   * without it the Runtime cannot prove *who* issued an observation, so it
+   * refuses rather than trusting whoever could write the state directory.
+   */
+  approvalTrustStore?: RuntimeApprovalTrustStore;
   /**
    * Instant source for the approval-expiry decision. Defaults to the system
    * clock; tests inject `FakeTemporalClock` so expiry proofs never depend on
@@ -1195,6 +1202,17 @@ export async function executeMission(
         approvalDecision,
       });
     }
+    if (!options.approvalTrustStore) {
+      return refuse({
+        status: 'failed',
+        evidence: createEvidenceBundle(task),
+        errors: [{
+          code: 'RUNTIME_APPROVAL_AUTHENTICITY_CONFIGURATION_UNAVAILABLE',
+          message: 'Approval-required execution needs a trusted approval issuer configuration; write access to the state directory is not authority.',
+        }],
+        approvalDecision,
+      });
+    }
     if (!idempotencyKey || !replayBinding) {
       return refuse({
         status: 'validation_failed',
@@ -1428,6 +1446,27 @@ export async function executeMission(
         return refuse({
           status: 'denied', evidence: createEvidenceBundle(task), approvalDecision,
           errors: [{ code: 'RUNTIME_APPROVAL_REJECTED', message: 'The persisted approval observation rejected this checkpoint.' }],
+        });
+      }
+      // Refuse an unauthentic approval before any claim is taken. Same decision
+      // function as the pre-adapter guard, not a second rule: the guard below
+      // stays the authoritative execution-time check.
+      const preClaimAuthenticity = options.approvalTrustStore.verifyApprovalObservationAuthenticity(
+        approvalObservation,
+      );
+      if (!preClaimAuthenticity.ok) {
+        approvalDecision = {
+          ...approvalDecision,
+          approved: false,
+          approvedBy: null,
+          authority: { ...observedAuthorityRef, state: 'refused' },
+        };
+        return refuse({
+          status: 'denied', evidence: createEvidenceBundle(task), approvalDecision,
+          errors: [{
+            code: `RUNTIME_${preClaimAuthenticity.code}`,
+            message: preClaimAuthenticity.message,
+          }],
         });
       }
       // Refuse an already-expired approval before any claim is taken. This is
@@ -1914,6 +1953,22 @@ export async function executeMission(
           evidenceCode: 'APPROVAL_REJECTED',
           runtimeCode: 'RUNTIME_APPROVAL_REJECTED',
           message: 'The persisted approval observation is not approved.',
+          observedHead: null, trackedDirty: null, untrackedDirty: null,
+        });
+      }
+      // Authoritative authenticity decision, taken on the observation just
+      // re-read from durable storage. Everything before this proves the
+      // approval is *well formed and bound*; only this proves it was *issued*
+      // by an authority this Runtime trusts, which is what makes write access
+      // to the state directory insufficient to authorize execution.
+      const guardAuthenticity = options.approvalTrustStore!.verifyApprovalObservationAuthenticity(
+        currentObservation,
+      );
+      if (!guardAuthenticity.ok) {
+        return refuseGuard({
+          evidenceCode: guardAuthenticity.code as RuntimeApprovalAuthorityEvidence['code'],
+          runtimeCode: `RUNTIME_${guardAuthenticity.code}`,
+          message: guardAuthenticity.message,
           observedHead: null, trackedDirty: null, untrackedDirty: null,
         });
       }

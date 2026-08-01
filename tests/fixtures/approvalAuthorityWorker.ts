@@ -12,6 +12,10 @@ import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import type { RuntimeApprovalObservation } from '../../src/approvalCheckpointAuthority.js';
+import {
+  createRuntimeApprovalTrustStore,
+  type RuntimeApprovalTrustedIssuer,
+} from '../../src/approvalIssuerAuthenticity.js';
 import { createDurableIdempotencyStore } from '../../src/durableIdempotencyStore.js';
 import { createDurableMissionRunLedger } from '../../src/durableMissionRunLedger.js';
 import type { RuntimeMissionRun } from '../../src/missionRunLedger.js';
@@ -55,6 +59,11 @@ export interface ApprovalAuthorityWorkerConfig {
    * makes cross-process expiry proofs deterministic instead of wall-clock bound.
    */
   evaluationInstant?: string;
+  /**
+   * Trusted issuers this worker verifies against. Only public key material
+   * crosses the process boundary; the parent keeps the signing key.
+   */
+  trustedIssuers: readonly RuntimeApprovalTrustedIssuer[];
 }
 
 interface ApprovalAuthorityWorkerSnapshot {
@@ -209,6 +218,7 @@ async function main(): Promise<void> {
     idempotencyStore: store,
     runLedger,
     approvalAuthority: config.approvalAuthority,
+    approvalTrustStore: createRuntimeApprovalTrustStore(config.trustedIssuers),
     ...(config.evaluationInstant === undefined
       ? {}
       : { clock: new FakeTemporalClock(config.evaluationInstant) }),

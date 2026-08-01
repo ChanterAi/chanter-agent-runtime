@@ -581,6 +581,7 @@ describe('durable idempotency store — failure isolation', () => {
       registry,
       idempotencyStore: harness.store,
       runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: harness.authorityFor(
         request,
         'auto_poster:test.durable.approve'

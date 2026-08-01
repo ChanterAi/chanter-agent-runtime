@@ -46,6 +46,7 @@ async function approvedExecutionOptions(
     registry,
     idempotencyStore: harness.store,
     runLedger: harness.runLedger,
+    approvalTrustStore: harness.trustStore,
     approvalAuthority: await harness.approve(request, registry, 'auto_poster:test.write'),
   };
 }
@@ -224,6 +225,7 @@ describe('executeMission — approval gate', () => {
       registry,
       idempotencyStore: harness.store,
       runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: harness.authorityFor(request, 'auto_poster:test.write'),
     });
 
@@ -273,6 +275,7 @@ describe('executeMission — approval gate', () => {
       registry,
       idempotencyStore: harness.store,
       runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: harness.authorityFor(request, 'auto_poster:test.write'),
     });
 
@@ -375,7 +378,7 @@ describe('executeMission — idempotency', () => {
 
     const read = await executeMission(
       makeRequest({ missionId: 'mission-read', action: 'test.read', tenant: tenantA, idempotencyKey: 'shared-key' }),
-      { registry, idempotencyStore: harness.store, runLedger: harness.runLedger }
+      { registry, idempotencyStore: harness.store, runLedger: harness.runLedger, approvalTrustStore: harness.trustStore }
     );
     const writeA = await harness.executeApproved(requestA, registry, 'auto_poster:test.write');
     const writeB = await harness.executeApproved(requestB, registry, 'auto_poster:test.write');
@@ -409,6 +412,7 @@ describe('executeMission — idempotency', () => {
       registry,
       idempotencyStore: harness.store,
       runLedger: harness.runLedger,
+      approvalTrustStore: harness.trustStore,
       approvalAuthority: harness.authorityFor(pendingRequest, 'auto_poster:test.write'),
     });
     const retried = await harness.executeApproved(

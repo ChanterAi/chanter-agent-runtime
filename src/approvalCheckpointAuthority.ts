@@ -11,6 +11,11 @@ import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmdirSync, unlinkSync 
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, normalize, parse, resolve, sep, win32 } from 'node:path';
 
+import {
+  normalizeRuntimeApprovalAuthenticity,
+  type RuntimeApprovalAuthenticity,
+} from './approvalIssuerAuthenticity.js';
+
 export const APPROVAL_CHECKPOINT_MANIFEST_SCHEMA_VERSION =
   'chanter.runtime.approval-checkpoint.v1' as const;
 export const APPROVAL_OBSERVATION_SCHEMA_VERSION =
@@ -139,6 +144,7 @@ export type ApprovalAuthorityErrorCode =
   | 'APPROVAL_REPOSITORY_UNTRACKED_CONFLICT'
   | 'APPROVAL_MANIFEST_HASH_MISMATCH'
   | 'APPROVAL_OBSERVATION_HASH_MISMATCH'
+  | 'APPROVAL_AUTHENTICITY_MALFORMED'
   | 'APPROVAL_AUTHORITY_BINDING_MISMATCH'
   | 'APPROVAL_NON_DURABLE_EXECUTION'
   | 'APPROVAL_NON_CLAIM_STORE'
@@ -244,6 +250,19 @@ export interface RuntimeApprovalObservation {
    */
   readonly approvalExpiresAt?: string;
   readonly observationHash: string;
+  /**
+   * Issuer authenticity, attached after `observationHash` is computed.
+   *
+   * Deliberately *not* part of the hash material: the signature is taken over
+   * `observationHash`, so including it here would be circular. Excluding it is
+   * safe exactly because the signature binds the hash, so an authenticity block
+   * lifted from another observation verifies against the wrong hash.
+   *
+   * Optional in the schema so a legacy unsigned observation stays readable for
+   * diagnostics and migration. It can never authorize execution: the Runtime's
+   * authority decision requires a verified block.
+   */
+  readonly authenticity?: RuntimeApprovalAuthenticity;
 }
 
 export type RuntimeApprovalObservationDraft = Omit<
@@ -279,6 +298,15 @@ export type RuntimeApprovalAuthorityRefusalCode =
   | 'APPROVAL_MANIFEST_HASH_MISMATCH'
   | 'APPROVAL_OBSERVATION_HASH_MISMATCH'
   | 'APPROVAL_AUTHORITY_BINDING_MISMATCH'
+  | 'APPROVAL_AUTHENTICITY_MISSING'
+  | 'APPROVAL_AUTHENTICITY_MALFORMED'
+  | 'APPROVAL_AUTHENTICITY_SCHEME_UNSUPPORTED'
+  | 'APPROVAL_AUTHENTICITY_ISSUER_UNKNOWN'
+  | 'APPROVAL_AUTHENTICITY_KEY_UNKNOWN'
+  | 'APPROVAL_AUTHENTICITY_ISSUER_SCOPE_MISMATCH'
+  | 'APPROVAL_AUTHENTICITY_VERIFICATION_FAILED'
+  | 'APPROVAL_AUTHENTICITY_CONFIGURATION_UNAVAILABLE'
+  | 'APPROVAL_AUTHENTICITY_CONFIGURATION_INVALID'
   | 'APPROVAL_UNSUPPORTED_SCHEMA'
   | 'APPROVAL_NON_DURABLE_EXECUTION'
   | 'APPROVAL_NON_CLAIM_STORE'
@@ -398,7 +426,7 @@ const OBSERVATION_FIELDS = new Set([
   'observationHash',
 ]);
 /** Permitted but not required; absence is the "no temporal bound" contract. */
-const OBSERVATION_OPTIONAL_FIELDS = new Set(['approvalExpiresAt']);
+const OBSERVATION_OPTIONAL_FIELDS = new Set(['approvalExpiresAt', 'authenticity']);
 const EVIDENCE_FIELDS = new Set([
   'schemaVersion',
   'event',
@@ -448,6 +476,15 @@ const REFUSAL_CODES = new Set<RuntimeApprovalAuthorityRefusalCode>([
   'APPROVAL_MANIFEST_HASH_MISMATCH',
   'APPROVAL_OBSERVATION_HASH_MISMATCH',
   'APPROVAL_AUTHORITY_BINDING_MISMATCH',
+  'APPROVAL_AUTHENTICITY_MISSING',
+  'APPROVAL_AUTHENTICITY_MALFORMED',
+  'APPROVAL_AUTHENTICITY_SCHEME_UNSUPPORTED',
+  'APPROVAL_AUTHENTICITY_ISSUER_UNKNOWN',
+  'APPROVAL_AUTHENTICITY_KEY_UNKNOWN',
+  'APPROVAL_AUTHENTICITY_ISSUER_SCOPE_MISMATCH',
+  'APPROVAL_AUTHENTICITY_VERIFICATION_FAILED',
+  'APPROVAL_AUTHENTICITY_CONFIGURATION_UNAVAILABLE',
+  'APPROVAL_AUTHENTICITY_CONFIGURATION_INVALID',
   'APPROVAL_UNSUPPORTED_SCHEMA',
   'APPROVAL_NON_DURABLE_EXECUTION',
   'APPROVAL_NON_CLAIM_STORE',
@@ -939,9 +976,25 @@ function parseObservation(value: unknown, verifyHash: boolean): RuntimeApprovalO
     // present key, which would change the hash material of an unbounded approval.
     ...(expiryPresent ? { approvalExpiresAt: record.approvalExpiresAt as string } : {}),
   };
+  // `observationWithoutHash` is assembled field by field above, so the
+  // authenticity block below is excluded from the hash material by
+  // construction rather than by a filtering step that could be forgotten.
+  let authenticity: RuntimeApprovalAuthenticity | undefined;
+  if (Object.hasOwn(record, 'authenticity')) {
+    const normalized = normalizeRuntimeApprovalAuthenticity(record.authenticity);
+    if (normalized === null) {
+      throw new ApprovalCheckpointAuthorityError(
+        'APPROVAL_AUTHENTICITY_MALFORMED',
+        'Approval observation authenticity block is malformed.',
+        'authenticity',
+      );
+    }
+    authenticity = normalized;
+  }
   const observation: RuntimeApprovalObservation = {
     ...observationWithoutHash,
     observationHash: record.observationHash as string,
+    ...(authenticity === undefined ? {} : { authenticity }),
   };
   if (verifyHash) {
     const expected = domainHash(APPROVAL_OBSERVATION_HASH_DOMAIN, observationHashMaterial(observationWithoutHash));
@@ -967,7 +1020,9 @@ export function createRuntimeApprovalObservation(
   // An explicitly `undefined` expiry means "unbounded" to a JS author, so drop
   // the key rather than fail it. Persisted JSON can never carry `undefined`, so
   // the decode path stays strict.
-  const { approvalExpiresAt, ...draftWithoutExpiry } = draft;
+  // Authenticity is dropped too: creation produces the exact material that gets
+  // signed, so attaching a signature is always a separate, explicit step.
+  const { approvalExpiresAt, authenticity: _authenticity, ...draftWithoutExpiry } = draft;
   const candidate = {
     ...draftWithoutExpiry,
     ...(approvalExpiresAt === undefined ? {} : { approvalExpiresAt }),
@@ -981,6 +1036,22 @@ export function createRuntimeApprovalObservation(
     ...withoutHash,
     observationHash: domainHash(APPROVAL_OBSERVATION_HASH_DOMAIN, observationHashMaterial(withoutHash)),
   }, true);
+}
+
+/**
+ * Attaches issuer authenticity to an observation whose `observationHash` is
+ * already fixed.
+ *
+ * The hash is deliberately left untouched: it is the exact value the signature
+ * was taken over, so recomputing it here would invalidate every signature. The
+ * result is re-decoded so a malformed block can never be attached.
+ */
+export function attachRuntimeApprovalAuthenticity(
+  observationInput: RuntimeApprovalObservation,
+  authenticity: RuntimeApprovalAuthenticity,
+): RuntimeApprovalObservation {
+  const observation = decodeRuntimeApprovalObservation(observationInput);
+  return decodeRuntimeApprovalObservation({ ...observation, authenticity });
 }
 
 /**

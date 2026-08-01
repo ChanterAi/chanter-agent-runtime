@@ -65,6 +65,7 @@ async function executeScheduleWithApprovalAuthority(
     registry,
     idempotencyStore: harness.store,
     runLedger: harness.runLedger,
+    approvalTrustStore: harness.trustStore,
     approvalAuthority: harness.authorityFor(request, operationId),
   });
   if (!approve || pendingOrRefused.status !== 'approval_required') return pendingOrRefused;
