@@ -57,6 +57,7 @@ import {
   createRuntimeApprovalAuthorityEvidence,
   createRuntimeApprovalCheckpointManifest,
   inspectRuntimeApprovalRepository,
+  isRuntimeApprovalObservationExpired,
   normalizeRuntimeApprovalEvidenceReferences,
   type RuntimeApprovalAuthorityEvidence,
   type RuntimeApprovalCheckpointManifest,
@@ -64,6 +65,7 @@ import {
   type RuntimeApprovalEvidenceReference,
   type RuntimeApprovalObservation,
 } from './approvalCheckpointAuthority.js';
+import { SystemTemporalClock, type TemporalClock } from './temporalAuthority.js';
 
 // ---------------------------------------------------------------------------
 // Mission request contract
@@ -539,6 +541,12 @@ export interface ExecuteMissionOptions {
   runLedger?: RuntimeMissionRunLedger;
   /** Required persisted checkpoint identity for every approval-required action. */
   approvalAuthority?: RuntimeMissionApprovalAuthorityInput;
+  /**
+   * Instant source for the approval-expiry decision. Defaults to the system
+   * clock; tests inject `FakeTemporalClock` so expiry proofs never depend on
+   * wall-clock timing.
+   */
+  clock?: TemporalClock;
   failureInjector?: (
     boundary:
       | 'after_runtime_receives_queue_id_before_result_persistence'
@@ -776,6 +784,7 @@ export async function executeMission(
   request: RuntimeMissionRequest,
   options: ExecuteMissionOptions
 ): Promise<RuntimeMissionResult> {
+  const clock = options.clock ?? new SystemTemporalClock();
   const startedAt = new Date().toISOString();
   const startedMs = Date.now();
   const traceId = request.traceId && request.traceId.trim() ? request.traceId : request.missionId;
@@ -1421,6 +1430,23 @@ export async function executeMission(
           errors: [{ code: 'RUNTIME_APPROVAL_REJECTED', message: 'The persisted approval observation rejected this checkpoint.' }],
         });
       }
+      // Refuse an already-expired approval before any claim is taken. This is
+      // the same decision function the pre-adapter guard uses, not a second
+      // rule: the guard below remains the authoritative execution-time check.
+      if (isRuntimeApprovalObservationExpired(approvalObservation, clock.nowInstant().getTime())) {
+        // An expired approval is never reported as approved, even though the
+        // persisted observation's own status is `approved`.
+        approvalDecision = {
+          ...approvalDecision,
+          approved: false,
+          approvedBy: null,
+          authority: { ...observedAuthorityRef, state: 'refused' },
+        };
+        return refuse({
+          status: 'denied', evidence: createEvidenceBundle(task), approvalDecision,
+          errors: [{ code: 'RUNTIME_APPROVAL_EXPIRED', message: 'The persisted approval observation expired before this resume.' }],
+        });
+      }
       task = approveTask(task, approvalObservation.approverId!, approvalObservation.note ?? undefined);
     } catch (error) {
       return refuse({
@@ -1888,6 +1914,18 @@ export async function executeMission(
           evidenceCode: 'APPROVAL_REJECTED',
           runtimeCode: 'RUNTIME_APPROVAL_REJECTED',
           message: 'The persisted approval observation is not approved.',
+          observedHead: null, trackedDirty: null, untrackedDirty: null,
+        });
+      }
+      // Authoritative execution-time expiry decision. It is evaluated here,
+      // after the claim is durably held and immediately before adapter entry,
+      // so an approval that expires at any point before this instant cannot
+      // authorize execution even though it was live when the resume began.
+      if (isRuntimeApprovalObservationExpired(currentObservation, clock.nowInstant().getTime())) {
+        return refuseGuard({
+          evidenceCode: 'APPROVAL_EXPIRED',
+          runtimeCode: 'RUNTIME_APPROVAL_EXPIRED',
+          message: 'The persisted approval expired before the authority decision.',
           observedHead: null, trackedDirty: null, untrackedDirty: null,
         });
       }

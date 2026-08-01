@@ -124,6 +124,7 @@ export type ApprovalAuthorityErrorCode =
   | 'APPROVAL_CHECKPOINT_MISSING'
   | 'APPROVAL_OBSERVATION_MISSING'
   | 'APPROVAL_REJECTED'
+  | 'APPROVAL_EXPIRED'
   | 'APPROVAL_REQUEST_MISMATCH'
   | 'APPROVAL_MISSION_MISMATCH'
   | 'APPROVAL_OPERATION_STEP_MISMATCH'
@@ -231,6 +232,17 @@ export interface RuntimeApprovalObservation {
   readonly evidenceReferences: readonly RuntimeApprovalEvidenceReference[];
   readonly checkpointManifestHash: string;
   readonly observedAt: string;
+  /**
+   * Optional temporal bound on this approval, canonical UTC millis, strictly
+   * later than `observedAt`.
+   *
+   * Absent — not null — when the approval carries no temporal bound, so an
+   * observation written without expiry keeps byte-identical hash material and
+   * its original `observationHash` stays verifiable. This mirrors
+   * `evaluateTemporalEligibilityV1`, where an absent authorization means no
+   * expiry is evaluated.
+   */
+  readonly approvalExpiresAt?: string;
   readonly observationHash: string;
 }
 
@@ -251,6 +263,7 @@ export type RuntimeApprovalAuthorityRefusalCode =
   | 'APPROVAL_CHECKPOINT_MISSING'
   | 'APPROVAL_OBSERVATION_MISSING'
   | 'APPROVAL_REJECTED'
+  | 'APPROVAL_EXPIRED'
   | 'APPROVAL_REQUEST_MISMATCH'
   | 'APPROVAL_MISSION_MISMATCH'
   | 'APPROVAL_OPERATION_STEP_MISMATCH'
@@ -384,6 +397,8 @@ const OBSERVATION_FIELDS = new Set([
   'observedAt',
   'observationHash',
 ]);
+/** Permitted but not required; absence is the "no temporal bound" contract. */
+const OBSERVATION_OPTIONAL_FIELDS = new Set(['approvalExpiresAt']);
 const EVIDENCE_FIELDS = new Set([
   'schemaVersion',
   'event',
@@ -417,6 +432,7 @@ const REFUSAL_CODES = new Set<RuntimeApprovalAuthorityRefusalCode>([
   'APPROVAL_CHECKPOINT_MISSING',
   'APPROVAL_OBSERVATION_MISSING',
   'APPROVAL_REJECTED',
+  'APPROVAL_EXPIRED',
   'APPROVAL_REQUEST_MISMATCH',
   'APPROVAL_MISSION_MISMATCH',
   'APPROVAL_OPERATION_STEP_MISMATCH',
@@ -497,9 +513,10 @@ function validateExactFields(
   allowed: ReadonlySet<string>,
   field: string,
   issues: ApprovalAuthorityValidationIssue[],
+  optional: ReadonlySet<string> = new Set(),
 ): void {
   for (const key of Object.keys(record)) {
-    if (!allowed.has(key)) {
+    if (!allowed.has(key) && !optional.has(key)) {
       addIssue(issues, 'APPROVAL_UNKNOWN_FIELD', `${field}.${key}`, 'Unknown field is not permitted.');
     }
   }
@@ -852,7 +869,7 @@ function parseObservation(value: unknown, verifyHash: boolean): RuntimeApprovalO
     throwIssues(issues);
     throw new ApprovalCheckpointAuthorityError('APPROVAL_INVALID_TYPE', 'Observation must be a data object.');
   }
-  validateExactFields(record, OBSERVATION_FIELDS, '$', issues);
+  validateExactFields(record, OBSERVATION_FIELDS, '$', issues, OBSERVATION_OPTIONAL_FIELDS);
   if (record.schemaVersion !== APPROVAL_OBSERVATION_SCHEMA_VERSION) {
     addIssue(issues, 'APPROVAL_UNSUPPORTED_SCHEMA', 'schemaVersion', 'Observation schema version is unsupported.');
   }
@@ -874,7 +891,22 @@ function parseObservation(value: unknown, verifyHash: boolean): RuntimeApprovalO
   }
   const references = parseEvidenceReferences(record.evidenceReferences, 'evidenceReferences', issues, true);
   requireSha256(record.checkpointManifestHash, 'checkpointManifestHash', issues);
-  requireCanonicalTimestamp(record.observedAt, 'observedAt', issues);
+  const observedAtValid = requireCanonicalTimestamp(record.observedAt, 'observedAt', issues);
+  // Mirrors validateTemporalAuthorizationV1: an expiry that is not strictly
+  // later than the approval instant is a contract violation, never a live
+  // approval that happens to be already expired.
+  const expiryPresent = Object.hasOwn(record, 'approvalExpiresAt');
+  const expiryValid = expiryPresent
+    && requireCanonicalTimestamp(record.approvalExpiresAt, 'approvalExpiresAt', issues);
+  if (expiryValid && observedAtValid
+    && Date.parse(record.approvalExpiresAt as string) <= Date.parse(record.observedAt as string)) {
+    addIssue(
+      issues,
+      'APPROVAL_INVALID_TIMESTAMP',
+      'approvalExpiresAt',
+      'approvalExpiresAt must be strictly later than observedAt.',
+    );
+  }
   requireSha256(
     record.observationHash,
     'observationHash',
@@ -903,6 +935,9 @@ function parseObservation(value: unknown, verifyHash: boolean): RuntimeApprovalO
     evidenceReferences: references,
     checkpointManifestHash: record.checkpointManifestHash as string,
     observedAt: record.observedAt as string,
+    // Spread conditionally: an `undefined` value would still canonicalize as a
+    // present key, which would change the hash material of an unbounded approval.
+    ...(expiryPresent ? { approvalExpiresAt: record.approvalExpiresAt as string } : {}),
   };
   const observation: RuntimeApprovalObservation = {
     ...observationWithoutHash,
@@ -929,8 +964,13 @@ export function decodeRuntimeApprovalObservation(value: unknown): RuntimeApprova
 export function createRuntimeApprovalObservation(
   draft: RuntimeApprovalObservationDraft,
 ): RuntimeApprovalObservation {
+  // An explicitly `undefined` expiry means "unbounded" to a JS author, so drop
+  // the key rather than fail it. Persisted JSON can never carry `undefined`, so
+  // the decode path stays strict.
+  const { approvalExpiresAt, ...draftWithoutExpiry } = draft;
   const candidate = {
-    ...draft,
+    ...draftWithoutExpiry,
+    ...(approvalExpiresAt === undefined ? {} : { approvalExpiresAt }),
     schemaVersion: APPROVAL_OBSERVATION_SCHEMA_VERSION,
     evidenceReferences: normalizeRuntimeApprovalEvidenceReferences(draft.evidenceReferences),
     observationHash: ZERO_SHA256,
@@ -941,6 +981,27 @@ export function createRuntimeApprovalObservation(
     ...withoutHash,
     observationHash: domainHash(APPROVAL_OBSERVATION_HASH_DOMAIN, observationHashMaterial(withoutHash)),
   }, true);
+}
+
+/**
+ * The single approval-expiry decision. Every caller in the authority path must
+ * use this function; there is deliberately no second expiry rule.
+ *
+ * Validity is the half-open interval `[observedAt, approvalExpiresAt)`: the
+ * boundary instant is already expired. This is not a new convention — it is the
+ * repository's existing rule, `evaluatedMs >= Date.parse(approvalExpiresAt)`
+ * in `evaluateTemporalEligibilityV1` (`src/temporalAuthority.ts`), which
+ * `tests/temporalAuthority.test.ts` pins as "an exact now >= boundary".
+ *
+ * An observation with no `approvalExpiresAt` carries no temporal bound and
+ * never expires, matching that evaluator's treatment of an absent authorization.
+ */
+export function isRuntimeApprovalObservationExpired(
+  observation: RuntimeApprovalObservation,
+  evaluatedAtMs: number,
+): boolean {
+  if (observation.approvalExpiresAt === undefined) return false;
+  return evaluatedAtMs >= Date.parse(observation.approvalExpiresAt);
 }
 
 function mismatch(code: ApprovalAuthorityErrorCode, field: string, message: string): never {

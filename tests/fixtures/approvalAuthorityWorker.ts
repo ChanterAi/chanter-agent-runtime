@@ -15,6 +15,7 @@ import type { RuntimeApprovalObservation } from '../../src/approvalCheckpointAut
 import { createDurableIdempotencyStore } from '../../src/durableIdempotencyStore.js';
 import { createDurableMissionRunLedger } from '../../src/durableMissionRunLedger.js';
 import type { RuntimeMissionRun } from '../../src/missionRunLedger.js';
+import { FakeTemporalClock } from '../../src/temporalAuthority.js';
 import {
   createMissionAdapterRegistry,
   executeMission,
@@ -49,6 +50,11 @@ export interface ApprovalAuthorityWorkerConfig {
   startFile?: string;
   /** Simulates abrupt process loss at an existing production failure boundary. */
   failureBoundary?: ApprovalAuthorityWorkerFailureBoundary;
+  /**
+   * Canonical UTC instant this worker evaluates approval expiry at. Supplying it
+   * makes cross-process expiry proofs deterministic instead of wall-clock bound.
+   */
+  evaluationInstant?: string;
 }
 
 interface ApprovalAuthorityWorkerSnapshot {
@@ -203,6 +209,9 @@ async function main(): Promise<void> {
     idempotencyStore: store,
     runLedger,
     approvalAuthority: config.approvalAuthority,
+    ...(config.evaluationInstant === undefined
+      ? {}
+      : { clock: new FakeTemporalClock(config.evaluationInstant) }),
     ...(config.failureBoundary !== undefined ? { failureInjector } : {}),
   });
   const report: ApprovalAuthorityWorkerResultReport = {

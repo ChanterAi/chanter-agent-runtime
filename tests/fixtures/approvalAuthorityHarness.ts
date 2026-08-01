@@ -18,6 +18,19 @@ import {
   type RuntimeMissionRequest,
   type RuntimeMissionResult,
 } from '../../src/missions.js';
+import type { TemporalClock } from '../../src/temporalAuthority.js';
+
+/** Fixed observation instant so every expiry proof is deterministic. */
+export const HARNESS_OBSERVED_AT = '2026-08-01T00:00:00.000Z';
+
+export interface ApprovalAuthorityHarnessOptions {
+  /** Injected into every executeMission call this harness makes. */
+  clock?: TemporalClock;
+  /** Bounds the approval the harness publishes; absent means unbounded. */
+  approvalExpiresAt?: string;
+  /** Extra options merged into the guarded resume call. */
+  executeOverrides?: Partial<ExecuteMissionOptions>;
+}
 
 export interface ApprovalAuthorityHarness {
   repositoryRoot: string;
@@ -72,7 +85,10 @@ const TEST_EVIDENCE: readonly RuntimeApprovalEvidenceReference[] = Object.freeze
   sha256: 'a'.repeat(64),
 }]);
 
-export function createApprovalAuthorityHarness(root: string): ApprovalAuthorityHarness {
+export function createApprovalAuthorityHarness(
+  root: string,
+  harnessOptions: ApprovalAuthorityHarnessOptions = {}
+): ApprovalAuthorityHarness {
   const repositoryRoot = join(root, 'repository');
   const stateDir = join(root, 'state');
   initializeApprovalTestRepository(repositoryRoot);
@@ -114,6 +130,7 @@ export function createApprovalAuthorityHarness(root: string): ApprovalAuthorityH
         idempotencyStore: store,
         runLedger,
         approvalAuthority: authority,
+        ...(harnessOptions.clock ? { clock: harnessOptions.clock } : {}),
       });
       if (pending.status !== 'approval_required') {
         throw new Error(`Expected approval_required while creating checkpoint, received ${pending.status}.`);
@@ -138,7 +155,10 @@ export function createApprovalAuthorityHarness(root: string): ApprovalAuthorityH
         note: 'Approved by production-backed test harness.',
         evidenceReferences: TEST_EVIDENCE,
         checkpointManifestHash: manifest.manifestHash,
-        observedAt: '2026-08-01T00:00:00.000Z',
+        observedAt: HARNESS_OBSERVED_AT,
+        ...(harnessOptions.approvalExpiresAt === undefined
+          ? {}
+          : { approvalExpiresAt: harnessOptions.approvalExpiresAt }),
       });
       const published = store.persistApprovalObservation(observation);
       if (published.status === 'conflict') throw new Error('Approval observation publication conflicted.');
@@ -164,6 +184,8 @@ export function createApprovalAuthorityHarness(root: string): ApprovalAuthorityH
       idempotencyStore: store,
       runLedger,
       approvalAuthority: authority,
+      ...(harnessOptions.clock ? { clock: harnessOptions.clock } : {}),
+      ...harnessOptions.executeOverrides,
     };
     return executeMission(request, options);
   };

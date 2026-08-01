@@ -286,6 +286,7 @@ export {
   decodeRuntimeApprovalObservation,
   createRuntimeApprovalObservation,
   assertRuntimeApprovalObservationMatchesManifest,
+  isRuntimeApprovalObservationExpired,
   createApprovalAuthorityBindingHash,
   decodeRuntimeApprovalAuthorityEvidence,
   createRuntimeApprovalAuthorityEvidence,

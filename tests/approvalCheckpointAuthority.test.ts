@@ -27,8 +27,17 @@ import {
   createRuntimeApprovalCheckpointManifest,
   createRuntimeApprovalObservation,
   decodeRuntimeApprovalCheckpointManifest,
+  decodeRuntimeApprovalObservation,
   inspectRuntimeApprovalRepository,
+  isRuntimeApprovalObservationExpired,
 } from '../src/approvalCheckpointAuthority.js';
+import {
+  createTemporalPolicyBindingHash,
+  evaluateTemporalEligibilityV1,
+  FakeTemporalClock,
+  TEMPORAL_AUTHORITY_FIXTURES_V1,
+  TEMPORAL_AUTHORITY_SCHEMA_VERSION,
+} from '../src/temporalAuthority.js';
 import { createDurableIdempotencyStore } from '../src/durableIdempotencyStore.js';
 import { createDurableMissionRunLedger } from '../src/durableMissionRunLedger.js';
 import { classifyReconciliationCandidate } from '../src/missionReconciliation.js';
@@ -39,7 +48,10 @@ import {
   type RuntimeMissionAdapter,
   type RuntimeMissionRequest,
 } from '../src/missions.js';
-import { createApprovalAuthorityHarness } from './fixtures/approvalAuthorityHarness.js';
+import {
+  createApprovalAuthorityHarness,
+  HARNESS_OBSERVED_AT,
+} from './fixtures/approvalAuthorityHarness.js';
 import type {
   ApprovalAuthorityWorkerConfig,
   ApprovalAuthorityWorkerResultReport,
@@ -196,6 +208,33 @@ function makeRequest(missionId = 'mission-approval-1'): RuntimeMissionRequest {
     idempotencyKey: `idempotency:${missionId}`,
     approval: { approved: true, approvedBy: 'transient-caller' },
   };
+}
+
+/** One hour after HARNESS_OBSERVED_AT, with the two adjacent boundary instants. */
+const EXPIRES_AT = '2026-08-01T01:00:00.000Z';
+const BEFORE_BOUNDARY = '2026-08-01T00:59:59.999Z';
+const AFTER_BOUNDARY = '2026-08-01T01:00:00.001Z';
+
+/** Standalone observation used for pure contract and hash-material assertions. */
+function expiringObservation(approvalExpiresAt: string | undefined) {
+  return createRuntimeApprovalObservation({
+    approvalRequestId: 'approval:expiry-contract',
+    checkpointId: 'checkpoint:expiry-contract',
+    missionId: 'mission-expiry-contract',
+    operationId: 'approval-test:write',
+    action: 'test.approval.write',
+    stepId: 'step:test.approval.write',
+    repositoryId: 'b'.repeat(64),
+    expectedHead: 'c'.repeat(40),
+    approvalPolicyId: 'policy:test.approval.write:v1',
+    status: 'approved',
+    approverId: 'founder',
+    note: null,
+    evidenceReferences: [{ evidenceId: 'handoff-evidence-v1', kind: 'artifact', sha256: 'a'.repeat(64) }],
+    checkpointManifestHash: 'd'.repeat(64),
+    observedAt: HARNESS_OBSERVED_AT,
+    approvalExpiresAt,
+  });
 }
 
 function makeAdapter() {
@@ -1619,6 +1658,214 @@ describe('persisted approval checkpoint authority — contracts and lifecycle', 
     assert.equal(result.approvalDecision.authority?.state, 'rejected');
     assert.equal(calls.length, 0);
     assert.equal(harness.store.inspectDurableState?.(request.missionId).claim, null);
+  });
+
+  it('uses the repository half-open expiry boundary and agrees with temporal authority', () => {
+    const observation = expiringObservation(EXPIRES_AT);
+    // Repository truth: src/temporalAuthority.ts evaluates
+    // `evaluatedMs >= Date.parse(approvalExpiresAt)`, pinned by the existing
+    // test "treats approval expiry as an exact now >= boundary". Validity is
+    // therefore the half-open interval [observedAt, approvalExpiresAt).
+    const cases: readonly (readonly [string, boolean])[] = [
+      [BEFORE_BOUNDARY, false],
+      [EXPIRES_AT, true],
+      [AFTER_BOUNDARY, true],
+    ];
+    for (const [instant, expectedExpired] of cases) {
+      assert.equal(
+        isRuntimeApprovalObservationExpired(observation, Date.parse(instant)),
+        expectedExpired,
+        `${instant} must be ${expectedExpired ? 'expired' : 'live'}`,
+      );
+      // The pre-existing temporal authority must reach the same verdict at the
+      // same instant, so approval expiry has exactly one boundary rule.
+      const policy = {
+        schemaVersion: TEMPORAL_AUTHORITY_SCHEMA_VERSION,
+        submittedAt: HARNESS_OBSERVED_AT,
+        maxAttempts: 3,
+      } as const;
+      const temporal = evaluateTemporalEligibilityV1({
+        operation: 'claim',
+        policy,
+        authorizationRequired: true,
+        authorization: {
+          authorizationId: 'authorization-approval-expiry',
+          authorizationVersion: 1,
+          approvedAt: HARNESS_OBSERVED_AT,
+          approvalExpiresAt: EXPIRES_AT,
+          approvedPolicyHash: createTemporalPolicyBindingHash(
+            TEMPORAL_AUTHORITY_FIXTURES_V1.missionPayloadHash,
+            policy,
+          ),
+        },
+        missionPayloadHash: TEMPORAL_AUTHORITY_FIXTURES_V1.missionPayloadHash,
+        state: {
+          attemptCount: 0, nextAttemptAt: null, leaseOwner: null, leaseToken: null,
+          leaseExpiresAt: null, terminalAt: null, terminalReason: null,
+        },
+        stateRevision: 'revision-001',
+        evaluatedAt: instant,
+      });
+      assert.equal(
+        temporal.eligible === false && temporal.reason === 'approval_expired',
+        expectedExpired,
+        `temporal authority must agree at ${instant}`,
+      );
+    }
+
+    // An observation with no bound never expires, matching that evaluator's
+    // treatment of an absent authorization.
+    const unbounded = expiringObservation(undefined);
+    assert.equal(unbounded.approvalExpiresAt, undefined);
+    assert.equal(isRuntimeApprovalObservationExpired(unbounded, Date.parse(AFTER_BOUNDARY)), false);
+  });
+
+  it('binds expiry into the observation hash without disturbing unbounded records', () => {
+    const unbounded = expiringObservation(undefined);
+    // An explicitly undefined expiry means unbounded, and must hash identically
+    // to an observation that never mentioned the field.
+    assert.equal(expiringObservation(undefined).observationHash, unbounded.observationHash);
+    // Expiry is inside the content hash, so it cannot be edited after approval.
+    const bounded = expiringObservation(EXPIRES_AT);
+    assert.notEqual(bounded.observationHash, unbounded.observationHash);
+    assert.notEqual(expiringObservation(AFTER_BOUNDARY).observationHash, bounded.observationHash);
+    // Tampering with the persisted expiry is caught by production decoding.
+    assert.throws(
+      () => decodeRuntimeApprovalObservation({ ...bounded, approvalExpiresAt: AFTER_BOUNDARY }),
+      /observationHash/,
+    );
+    // Contract violations fail closed rather than becoming a live approval.
+    for (const invalid of [HARNESS_OBSERVED_AT, '2026-07-31T23:59:59.999Z']) {
+      assert.throws(() => expiringObservation(invalid), /strictly later than observedAt/);
+    }
+    assert.throws(() => expiringObservation('2026-08-01T01:00:00Z'), /canonical UTC/);
+  });
+
+  it('executes an approved authority that has not expired', async () => {
+    const harness = createApprovalAuthorityHarness(nextCase(), {
+      clock: new FakeTemporalClock(BEFORE_BOUNDARY),
+      approvalExpiresAt: EXPIRES_AT,
+    });
+    const { adapter, calls } = makeAdapter();
+    const registry = createMissionAdapterRegistry([adapter]);
+    const request = makeRequest('mission-expiry-live');
+
+    const result = await harness.executeApproved(request, registry, 'approval-test:write');
+
+    assert.equal(result.status, 'succeeded');
+    assert.equal(result.approvalDecision.authority?.state, 'approved');
+    assert.equal(calls.length, 1);
+    const observation = harness.store.getApprovalObservation(request.missionId);
+    assert.equal(observation?.approvalExpiresAt, EXPIRES_AT);
+  });
+
+  it('refuses a resume whose approval expired, exactly at the boundary and after it', async () => {
+    for (const instant of [EXPIRES_AT, AFTER_BOUNDARY]) {
+      const harness = createApprovalAuthorityHarness(nextCase(), {
+        clock: new FakeTemporalClock(instant),
+        approvalExpiresAt: EXPIRES_AT,
+      });
+      const { adapter, calls } = makeAdapter();
+      const registry = createMissionAdapterRegistry([adapter]);
+      const request = makeRequest(`mission-expired-${Date.parse(instant)}`);
+
+      const result = await harness.executeApproved(request, registry, 'approval-test:write');
+
+      assert.equal(result.status, 'denied', `${instant} must refuse`);
+      assert.equal(result.errors[0]?.code, 'RUNTIME_APPROVAL_EXPIRED');
+      assert.equal(result.approvalDecision.approved, false);
+      assert.equal(calls.length, 0);
+      // An expired approval must never take execution authority.
+      assert.equal(harness.store.inspectDurableState?.(request.missionId).claim, null);
+      assert.equal(harness.store.inspectDurableState?.(request.missionId).completed, null);
+    }
+  });
+
+  it('refuses at the guard when the approval expires after the claim is held', async () => {
+    const clock = new FakeTemporalClock(BEFORE_BOUNDARY);
+    const harness = createApprovalAuthorityHarness(nextCase(), {
+      clock,
+      approvalExpiresAt: EXPIRES_AT,
+      executeOverrides: {
+        // Expire the approval after the durable claim exists and before the
+        // guard runs, so only the authoritative decision point can catch it.
+        failureInjector: (boundary) => {
+          if (boundary === 'after_claim_acquisition_before_approval_guard') {
+            clock.setWallInstant(EXPIRES_AT);
+          }
+        },
+      },
+    });
+    const { adapter, calls } = makeAdapter();
+    const registry = createMissionAdapterRegistry([adapter]);
+    const request = makeRequest('mission-expired-mid-flight');
+
+    const result = await harness.executeApproved(request, registry, 'approval-test:write');
+
+    assert.equal(result.status, 'validation_failed');
+    assert.equal(result.errors[0]?.code, 'RUNTIME_APPROVAL_EXPIRED');
+    assert.equal(calls.length, 0);
+    assert.equal(result.approvalDecision.authority?.state, 'refused');
+    // Only the exact unexecuted claim is released; no new terminal state exists.
+    assert.equal(harness.store.inspectDurableState?.(request.missionId).claim, null);
+    const executionRun = harness.runLedger.listRunsByMission(request.missionId)
+      .find((run) => run.events.some((event) => event.type === 'claim_acquired'));
+    assert.deepEqual(executionRun?.events.slice(-2).map((event) => event.type), [
+      'approval_authority_refused',
+      'refused',
+    ]);
+    assert.equal(executionRun?.state, 'refused');
+    // The refusal is attributable to content-addressed expiry evidence.
+    const refusal = executionRun?.events.at(-2)?.approvalAuthority?.refusalSignature;
+    assert.ok(refusal);
+    assert.equal(harness.store.getApprovalAuthorityEvidence(refusal)?.code, 'APPROVAL_EXPIRED');
+  });
+
+  it('cannot revive an expired approval across a real process restart', async () => {
+    const root = nextCase();
+    const harness = createApprovalAuthorityHarness(root, {
+      clock: new FakeTemporalClock(BEFORE_BOUNDARY),
+      approvalExpiresAt: EXPIRES_AT,
+    });
+    const { adapter } = makeAdapter();
+    const registry = createMissionAdapterRegistry([adapter]);
+    const request = makeRequest('mission-expired-restart');
+    // The approval is live here: the checkpoint and observation are published
+    // by a process that has not yet reached expiry.
+    const authority = await harness.approve(request, registry, 'approval-test:write');
+    assert.equal(harness.store.getApprovalObservation(request.missionId)?.approvalExpiresAt, EXPIRES_AT);
+
+    const effectDir = join(root, 'effects');
+    const { report } = runWorker(root, {
+      stateDir: harness.stateDir,
+      repositoryRoot: harness.repositoryRoot,
+      request,
+      approvalAuthority: authority,
+      effectDir,
+      adapterMode: 'succeed',
+      evaluationInstant: AFTER_BOUNDARY,
+    });
+
+    assert.equal((report as ApprovalAuthorityWorkerResultReport).kind, 'result');
+    const result = (report as ApprovalAuthorityWorkerResultReport).result;
+    assert.equal(result.status, 'denied');
+    assert.equal(result.errors[0]?.code, 'RUNTIME_APPROVAL_EXPIRED');
+    assert.equal(existsSync(effectDir), false, 'an expired approval must produce no effect');
+    assert.equal(harness.store.inspectDurableState?.(request.missionId).claim, null);
+    assert.equal(harness.store.inspectDurableState?.(request.missionId).completed, null);
+
+    // A second restart cannot revive it either.
+    const second = runWorker(root, {
+      stateDir: harness.stateDir,
+      repositoryRoot: harness.repositoryRoot,
+      request,
+      approvalAuthority: authority,
+      effectDir,
+      adapterMode: 'succeed',
+      evaluationInstant: AFTER_BOUNDARY,
+    });
+    assert.equal((second.report as ApprovalAuthorityWorkerResultReport).result.status, 'denied');
+    assert.equal(existsSync(effectDir), false);
   });
 
   it('rejects unknown fields and conflicting immutable checkpoint publication', () => {
