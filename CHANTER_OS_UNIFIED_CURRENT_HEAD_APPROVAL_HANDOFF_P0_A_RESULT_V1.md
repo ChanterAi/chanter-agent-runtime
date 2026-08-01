@@ -22,7 +22,9 @@ was subsequently implemented on this branch, which is what closes the P0-A block
 - Remote: `origin` → `https://github.com/chanterAi/chanter-agent-runtime.git`
 - Branch upstream: **none configured** (`git rev-parse @{u}` exits 128)
 - Base commit: `df3b85efaf60a8f45c06d9d229c65984463f10f9`
-- Relative to local `master`: 4 commits ahead, 0 behind
+- Implementation commit: `244c93f7feeb26f8ee2973e04d5db1e061f35b76`
+  (`feat(runtime): bind approval handoff to current head`)
+- Relative to local `master` at base: 4 commits ahead, 0 behind
 - Push status: **nothing pushed**
 
 ## Implemented Seam
