@@ -487,3 +487,15 @@ export {
   calculateRealAIValue,
 } from './realAIValueContract.js';
 
+// ── Mission Real AI Value Observation (P0) ──
+export type {
+  MissionValueObservationAuthority,
+  MissionValueObservationMissionRef,
+  MissionRealAIValueObservation,
+  CreateMissionValueObservationInput,
+} from './missionValueObservation.js';
+export {
+  MISSION_VALUE_OBSERVATION_VERSION,
+  createMissionValueObservation,
+} from './missionValueObservation.js';
+
