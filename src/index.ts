@@ -470,3 +470,20 @@ export {
   createEnvelopePayloadHash,
   envelopeToRuntimeMissionRequest,
 } from './missionEnvelope.js';
+
+// ── Executable Real AI Value Contract (P0) ──
+export type {
+  RealAIValueInput,
+  RealAIValueOutput,
+  RealAIValueFactorName,
+  RealAIValueErrorCode,
+} from './realAIValueContract.js';
+export {
+  REAL_AI_VALUE_CALCULATION_VERSION,
+  REAL_AI_VALUE_FACTOR_NAMES,
+  RealAIValueValidationError,
+  calculateCapability,
+  calculateControlledExecution,
+  calculateRealAIValue,
+} from './realAIValueContract.js';
+
