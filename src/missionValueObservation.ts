@@ -14,6 +14,7 @@ import {
   type RealAIValueInput,
   type RealAIValueOutput,
 } from './realAIValueContract.js';
+import type { RuntimeMissionResult } from './missions.js';
 
 // ---------------------------------------------------------------------------
 // Schema version
@@ -143,3 +144,62 @@ export function createMissionValueObservation(
     authority: 'non-authoritative' as const,
   });
 }
+
+// ---------------------------------------------------------------------------
+// Attachment helper
+// ---------------------------------------------------------------------------
+
+/**
+ * Attaches a mission Real AI Value observation to a completed RuntimeMissionResult.
+ *
+ * Reuses `createMissionValueObservation` directly for all factor validation
+ * and calculation — if factors are invalid, existing `RealAIValueValidationError`
+ * propagates unchanged.
+ *
+ * @throws {TypeError} if input result is missing/invalid or observation mission reference mismatches.
+ * @throws {RealAIValueValidationError} if factor input is invalid.
+ */
+export function attachMissionValueObservation(
+  result: RuntimeMissionResult,
+  factorsOrObservation: RealAIValueInput | MissionRealAIValueObservation,
+): RuntimeMissionResult {
+  if (!result || typeof result !== 'object') {
+    throw new TypeError('attachMissionValueObservation requires a valid RuntimeMissionResult.');
+  }
+
+  let observation: MissionRealAIValueObservation;
+
+  if (
+    factorsOrObservation &&
+    typeof factorsOrObservation === 'object' &&
+    'observationVersion' in factorsOrObservation &&
+    'value' in factorsOrObservation
+  ) {
+    const obs = factorsOrObservation as MissionRealAIValueObservation;
+    if (
+      obs.mission.missionId !== result.missionId ||
+      obs.mission.traceId !== result.traceId ||
+      obs.mission.product !== result.product ||
+      obs.mission.action !== result.action
+    ) {
+      throw new TypeError(
+        'Mission reference in value observation does not match the target RuntimeMissionResult.',
+      );
+    }
+    observation = obs;
+  } else {
+    observation = createMissionValueObservation({
+      missionId: result.missionId,
+      traceId: result.traceId,
+      product: result.product,
+      action: result.action,
+      factors: factorsOrObservation as RealAIValueInput,
+    });
+  }
+
+  return Object.freeze({
+    ...result,
+    valueObservation: observation,
+  });
+}
+

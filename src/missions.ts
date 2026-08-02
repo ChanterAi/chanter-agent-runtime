@@ -67,6 +67,11 @@ import {
 } from './approvalCheckpointAuthority.js';
 import type { RuntimeApprovalTrustStore } from './approvalIssuerAuthenticity.js';
 import { SystemTemporalClock, type TemporalClock } from './temporalAuthority.js';
+import type { RealAIValueInput } from './realAIValueContract.js';
+import {
+  createMissionValueObservation,
+  type MissionRealAIValueObservation,
+} from './missionValueObservation.js';
 
 // ---------------------------------------------------------------------------
 // Mission request contract
@@ -214,6 +219,7 @@ export interface RuntimeMissionResult {
   startedAt: string;
   completedAt: string;
   durationMs: number;
+  valueObservation?: MissionRealAIValueObservation | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -564,6 +570,11 @@ export interface ExecuteMissionOptions {
     request: RuntimeMissionRequest,
     result?: RuntimeMissionResult
   ) => void;
+  /**
+   * Optional Real AI Value factor inputs. When provided, an observational
+   * Real AI Value record is constructed and attached to the mission result.
+   */
+  valueFactors?: RealAIValueInput;
 }
 
 interface ResultDraft {
@@ -575,6 +586,7 @@ interface ResultDraft {
   policyDecision?: RuntimeActionDecision | null;
   approvalDecision?: RuntimeMissionApprovalDecision;
   idempotency?: RuntimeMissionIdempotencyResult;
+  valueObservation?: MissionRealAIValueObservation | null;
 }
 
 function redactErrors(errors: RuntimeMissionError[] | undefined): RuntimeMissionError[] {
@@ -831,6 +843,18 @@ export async function executeMission(
       startedAt,
       completedAt,
       durationMs: Math.max(0, Date.now() - startedMs),
+      valueObservation:
+        draft.valueObservation !== undefined
+          ? draft.valueObservation
+          : options.valueFactors
+            ? createMissionValueObservation({
+                missionId: request.missionId,
+                traceId,
+                product: request.product,
+                action: request.action,
+                factors: options.valueFactors,
+              })
+            : null,
     };
   };
 
@@ -1100,6 +1124,7 @@ export async function executeMission(
       policyDecision: existing.policyDecision,
       approvalDecision: existing.approvalDecision,
       idempotency: { key: idempotencyKey, outcome: 'duplicate', originalMissionId: existing.missionId },
+      valueObservation: existing.valueObservation,
     });
   };
   if (

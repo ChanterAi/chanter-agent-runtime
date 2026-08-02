@@ -497,5 +497,6 @@ export type {
 export {
   MISSION_VALUE_OBSERVATION_VERSION,
   createMissionValueObservation,
+  attachMissionValueObservation,
 } from './missionValueObservation.js';
 
