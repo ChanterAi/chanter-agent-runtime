@@ -487,6 +487,71 @@ export {
   calculateRealAIValue,
 } from './realAIValueContract.js';
 
+// ── Exact structured output schema for agentic plan nodes (P0) ──
+export type {
+  AgenticStringSchema,
+  AgenticNumberSchema,
+  AgenticBooleanSchema,
+  AgenticEnumSchema,
+  AgenticArraySchema,
+  AgenticObjectSchema,
+  AgenticOutputSchema,
+  AgenticSchemaIssueCode,
+  AgenticSchemaIssue,
+  AgenticSchemaValidation,
+} from './agenticNodeSchema.js';
+export {
+  AGENTIC_SCHEMA_MAX_DEPTH,
+  AGENTIC_SCHEMA_MAX_ISSUES,
+  validateAgenticOutput,
+  canonicalizeAgenticSchema,
+} from './agenticNodeSchema.js';
+
+// ── Bounded agentic plan node execution (P0) ──
+export type {
+  AgenticRiskClass,
+  AgenticVerifiabilityClass,
+  AgenticSideEffectClass,
+  AgenticWorkerKind,
+  AgenticNodeStatus,
+  AgenticNodeIdempotencyOutcome,
+  AgenticNodeErrorCode,
+  AgenticNodeError,
+  AgenticNodeIdentity,
+  AgenticNodeBudget,
+  AgenticNodeEvidencePolicy,
+  AgenticNodeCapabilityBinding,
+  AgenticNodeRequest,
+  AgenticEvidenceKind,
+  AgenticNodeEvidenceDraft,
+  AgenticNodeEvidence,
+  AgenticNodeToolCallRecord,
+  AgenticNodeModelCall,
+  AgenticNodeCost,
+  AgenticNodeResult,
+  AgenticNodeToolInvoker,
+  AgenticNodeWorkerContext,
+  AgenticNodeWorkerOutcome,
+  AgenticNodeWorker,
+  AgenticNodeWorkerRegistry,
+  AgenticNodeWorkerRecord,
+  AgenticNodeClaimOutcome,
+  AgenticNodeRecordStore,
+  ExecuteAgenticNodeOptions,
+} from './agenticNode.js';
+export {
+  AGENTIC_NODE_CONTRACT_VERSION,
+  AGENTIC_NODE_OUTPUT_HASH_DOMAIN,
+  AGENTIC_NODE_EXECUTION_HASH_DOMAIN,
+  AGENTIC_NODE_LIMITS,
+  createAgenticWorkerRegistry,
+  createInMemoryAgenticNodeRecordStore,
+  canonicalizeAgenticJson,
+  createAgenticOutputHash,
+  createAgenticExecutionHash,
+  executeAgenticNode,
+} from './agenticNode.js';
+
 // ── Mission Real AI Value Observation (P0) ──
 export type {
   MissionValueObservationAuthority,
