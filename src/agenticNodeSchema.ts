@@ -251,6 +251,61 @@ export function validateAgenticOutput(
 }
 
 /**
+ * Projects the closed schema into the JSON Schema dialect model providers accept
+ * for constrained decoding.
+ *
+ * This is a *projection*, never a replacement. The provider is asked to decode
+ * within these bounds as an optimization; the returned document is still
+ * validated by `validateAgenticOutput` against the closed schema above, because
+ * a provider's constrained-decoding implementation is not something this fabric
+ * can verify. Notably `additionalProperties: false` is emitted on every object —
+ * an undeclared field is refused either way, but saying so up front stops most
+ * providers from generating one at all.
+ */
+export function agenticSchemaToJsonSchema(schema: AgenticOutputSchema): JsonValue {
+  switch (schema.kind) {
+    case 'string': {
+      const node: Record<string, JsonValue> = { type: 'string' };
+      if (schema.minLength !== undefined) node.minLength = schema.minLength;
+      if (schema.maxLength !== undefined) node.maxLength = schema.maxLength;
+      return node;
+    }
+    case 'number': {
+      const node: Record<string, JsonValue> = { type: schema.integer === true ? 'integer' : 'number' };
+      if (schema.minimum !== undefined) node.minimum = schema.minimum;
+      if (schema.maximum !== undefined) node.maximum = schema.maximum;
+      return node;
+    }
+    case 'boolean':
+      return { type: 'boolean' };
+    case 'enum':
+      return { type: 'string', enum: [...schema.values] };
+    case 'array': {
+      const node: Record<string, JsonValue> = {
+        type: 'array',
+        items: agenticSchemaToJsonSchema(schema.items),
+      };
+      if (schema.minItems !== undefined) node.minItems = schema.minItems;
+      if (schema.maxItems !== undefined) node.maxItems = schema.maxItems;
+      return node;
+    }
+    case 'object': {
+      const optional = new Set(schema.optional ?? []);
+      const properties: Record<string, JsonValue> = {};
+      const required: string[] = [];
+      for (const field of Object.keys(schema.fields).sort()) {
+        const child = schema.fields[field];
+        /* c8 ignore next -- unreachable: `field` comes from Object.keys of the same record. */
+        if (!child) continue;
+        properties[field] = agenticSchemaToJsonSchema(child);
+        if (!optional.has(field)) required.push(field);
+      }
+      return { type: 'object', properties, required, additionalProperties: false };
+    }
+  }
+}
+
+/**
  * Stable textual identity of a schema, for binding a node payload hash to the
  * exact contract its output was validated against. Field order is normalized so
  * two structurally identical schemas always produce identical bytes.

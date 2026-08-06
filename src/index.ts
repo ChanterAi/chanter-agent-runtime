@@ -505,6 +505,7 @@ export {
   AGENTIC_SCHEMA_MAX_ISSUES,
   validateAgenticOutput,
   canonicalizeAgenticSchema,
+  agenticSchemaToJsonSchema,
 } from './agenticNodeSchema.js';
 
 // ── Bounded agentic plan node execution (P0) ──
@@ -551,6 +552,49 @@ export {
   createAgenticExecutionHash,
   executeAgenticNode,
 } from './agenticNode.js';
+
+// ── Governed provider-backed model execution (P0) ──
+export type {
+  AgenticProviderCostMode,
+  AgenticProviderPricing,
+  AgenticProviderRetryPolicy,
+  AgenticProviderBinding,
+  AgenticProviderBindingRegistry,
+  AgenticAdmittedContextItem,
+  AgenticGovernedModelRequest,
+  AgenticProviderFailureKind,
+  AgenticProviderFailure,
+  AgenticProviderFallbackDecision,
+  AgenticMonetaryCostSource,
+  AgenticProviderUsageRecord,
+  AgenticGovernedModelOutcome,
+  AgenticProviderDispatch,
+  AgenticProviderRawResult,
+  AgenticProviderAdapter,
+  AgenticProviderUsageStore,
+  GovernedModelInvocationOptions,
+} from './agenticModelProvider.js';
+export {
+  AGENTIC_MODEL_PROVIDER_CONTRACT_VERSION,
+  AGENTIC_MODEL_PROVIDER_LIMITS,
+  createAgenticProviderBindingRegistry,
+  createInMemoryAgenticProviderUsageStore,
+  costEnforcementFor,
+  createProviderCallKey,
+  composeAgenticModelPrompt,
+  resolveProviderCost,
+  collectCitations,
+  invokeGovernedModel,
+} from './agenticModelProvider.js';
+export type { AgenticModelWorkerOptions } from './agenticModelWorker.js';
+export { createAgenticModelWorker } from './agenticModelWorker.js';
+export type { OllamaAdapterOptions } from './adapters/ollamaModelAdapter.js';
+export { OLLAMA_ADAPTER_ID, createOllamaModelAdapter } from './adapters/ollamaModelAdapter.js';
+export type {
+  SimulatedProviderBehaviour,
+  SimulatedProviderScript,
+} from './adapters/simulatedModelAdapter.js';
+export { SIMULATED_ADAPTER_ID, createSimulatedModelAdapter } from './adapters/simulatedModelAdapter.js';
 
 // ── Mission Real AI Value Observation (P0) ──
 export type {
