@@ -287,6 +287,100 @@ export type AgenticMonetaryCostSource =
   | 'unpriced_local_compute'
   | 'not_measured';
 
+// ---------------------------------------------------------------------------
+// Billing reconciliation
+// ---------------------------------------------------------------------------
+
+/**
+ * How an external charge was independently re-established.
+ *
+ * `provider_generation_lookup` means the provider was asked, through a separate
+ * authenticated read, what it actually charged for this exact generation. That
+ * is genuinely independent of the inference response — a different endpoint,
+ * queried after the fact, keyed by the provider's own record id.
+ *
+ * There is deliberately no member for a price list, a calculator, or a
+ * dashboard figure. None of those is evidence of a charge; they are evidence of
+ * a rate, and a rate reconciles nothing.
+ */
+export type AgenticBillingEvidenceType = 'provider_generation_lookup' | 'none';
+
+export type AgenticReconciliationVerdict =
+  /** Both amounts present and within the documented rounding granularity. */
+  | 'matched'
+  /** Both amounts present and materially different. Never silently accepted. */
+  | 'mismatched'
+  /** Evidence was sought and could not be obtained. Not a match, not a failure. */
+  | 'unavailable'
+  /** No reconciliation applies — an unbilled or unpriced binding. */
+  | 'not_attempted';
+
+/**
+ * Costs are recorded in whole micros, so a charge and the evidence for it can
+ * legitimately differ by less than one micro purely through rounding. One micro
+ * is a millionth of a dollar; a discrepancy that small is arithmetic, not a
+ * billing disagreement.
+ */
+export const AGENTIC_RECONCILIATION_TOLERANCE_MICROS = 1;
+
+export interface AgenticProviderReconciliation {
+  readonly evidenceType: AgenticBillingEvidenceType;
+  readonly verdict: AgenticReconciliationVerdict;
+  /** The provider's own authoritative charge for this generation, in micros. */
+  readonly externalAmountMicros: number | null;
+  /** `external − recorded`. `null` when either side is absent. */
+  readonly deltaMicros: number | null;
+  /**
+   * The endpoint the billing counterparty actually routed to. Provenance only:
+   * it is *not* the charge, and must never be substituted for one.
+   */
+  readonly upstreamProvider: string | null;
+  readonly upstreamRequestId: string | null;
+  /**
+   * What the counterparty itself paid upstream, when it reports that. Useful
+   * provenance, and explicitly **not** CHANTER's spend — CHANTER's spend is what
+   * its own billing counterparty charged it.
+   */
+  readonly upstreamInferenceCostMicros: number | null;
+  readonly detail: string | null;
+  readonly checkedAt: string | null;
+}
+
+/** A reconciliation that was never attempted, for bindings that cannot be billed. */
+export const AGENTIC_RECONCILIATION_NOT_ATTEMPTED: AgenticProviderReconciliation = Object.freeze({
+  evidenceType: 'none',
+  verdict: 'not_attempted',
+  externalAmountMicros: null,
+  deltaMicros: null,
+  upstreamProvider: null,
+  upstreamRequestId: null,
+  upstreamInferenceCostMicros: null,
+  detail: null,
+  checkedAt: null,
+});
+
+/**
+ * Converts a provider-reported amount in whole currency units into micros.
+ *
+ * Rounds **up** for any positive amount, so a real charge smaller than one micro
+ * can never be recorded as zero. Reporting `0` for money that was actually spent
+ * is the same class of error as reporting `0` for an unmeasured cost, and this
+ * fabric refuses both.
+ */
+export function currencyToMicros(amount: number | null | undefined): number | null {
+  if (typeof amount !== 'number' || !Number.isFinite(amount) || amount < 0) return null;
+  if (amount === 0) return 0;
+  const micros = amount * 1_000_000;
+  // Binary floating point cannot represent most decimal amounts exactly, so a
+  // charge of exactly N micros can arrive as N + 3e-14. Rounding up blindly
+  // would inflate every such charge by a micro *and* make an exactly-matching
+  // reconciliation read as a mismatch. So representation noise is absorbed
+  // first, and only a genuine fraction of a micro rounds up.
+  const nearestWhole = Math.round(micros);
+  const resolved = Math.abs(micros - nearestWhole) < 1e-6 ? nearestWhole : Math.ceil(micros);
+  return Math.max(1, resolved);
+}
+
 /**
  * The durable record of exactly one provider invocation.
  *
@@ -326,6 +420,16 @@ export interface AgenticProviderUsageRecord {
   readonly fallbackDecision: AgenticProviderFallbackDecision;
   readonly fallbackFromBindingId: string | null;
   readonly evidenceReferencesCited: readonly string[];
+  /**
+   * Independent evidence for this charge, attached *after* the row is durable.
+   *
+   * Deliberately a second write rather than part of the first: the charge
+   * already happened when the provider answered, so recording it must not wait
+   * on a further network round trip that could fail or crash. A charge with
+   * unavailable reconciliation is a known cost; a charge lost while trying to
+   * reconcile it is an untracked one.
+   */
+  readonly reconciliation: AgenticProviderReconciliation;
   readonly recordedAt: string;
 }
 
@@ -378,9 +482,29 @@ export interface AgenticProviderRawResult {
   readonly failure: AgenticProviderFailure | null;
 }
 
+/** What an adapter needs in order to re-read one charge from its provider. */
+export interface AgenticProviderReconciliationRequest {
+  readonly binding: AgenticProviderBinding;
+  /** The provider's own record id for the charge, from the invocation result. */
+  readonly providerRequestId: string;
+  /** What this fabric durably recorded, so the adapter can compute the delta. */
+  readonly recordedCostMicros: number | null;
+  readonly timeoutMs: number;
+  readonly signal: AbortSignal;
+}
+
 export interface AgenticProviderAdapter {
   readonly adapterId: string;
   invoke(dispatch: AgenticProviderDispatch): Promise<AgenticProviderRawResult>;
+  /**
+   * Independently re-reads what the provider actually charged.
+   *
+   * Optional, because most providers expose no such endpoint — and a binding
+   * whose adapter cannot reconcile is not thereby broken, it is simply
+   * `unavailable` rather than `matched`. It must be a **read**: nothing here may
+   * cause a second charge.
+   */
+  reconcile?(request: AgenticProviderReconciliationRequest): Promise<AgenticProviderReconciliation>;
 }
 
 /**
@@ -395,6 +519,16 @@ export interface AgenticProviderUsageStore {
   read(providerCallKey: string): AgenticProviderUsageRecord | null;
   record(usage: AgenticProviderUsageRecord): void;
   listForNode(idempotencyKey: string): readonly AgenticProviderUsageRecord[];
+  /**
+   * Attaches billing evidence to an already-durable charge.
+   *
+   * Must never create a row. Reconciliation describes a charge that is already
+   * recorded; a reconciliation without a charge would be evidence for nothing.
+   */
+  recordReconciliation(
+    providerCallKey: string,
+    reconciliation: AgenticProviderReconciliation,
+  ): void;
 }
 
 export function createInMemoryAgenticProviderUsageStore(): AgenticProviderUsageStore {
@@ -408,6 +542,11 @@ export function createInMemoryAgenticProviderUsageStore(): AgenticProviderUsageS
       [...records.values()]
         .filter((record) => record.idempotencyKey === idempotencyKey)
         .sort((left, right) => (left.providerCallKey < right.providerCallKey ? -1 : 1)),
+    recordReconciliation: (providerCallKey, reconciliation) => {
+      const existing = records.get(providerCallKey);
+      if (!existing) return;
+      records.set(providerCallKey, { ...existing, reconciliation });
+    },
   };
 }
 
@@ -686,11 +825,25 @@ export async function invokeGovernedModel(
       clock,
       deadlineMs,
     );
-    if (attempt.usage) usage.push(attempt.usage);
 
     if (attempt.ok) {
+      // The charge is already durable. Independent billing evidence is sought
+      // now, and whatever comes back — including nothing — is attached to the
+      // row rather than allowed to affect the execution outcome.
+      let settled = attempt.usage;
+      if (settled && attempt.reconcilable === true) {
+        const binding = options.registry.resolve(bindingId);
+        const adapter = binding ? options.adapters.get(binding.adapterId) : undefined;
+        if (binding && adapter) {
+          const reconciliation = await attachReconciliation(settled, binding, adapter, options, clock);
+          settled = { ...settled, reconciliation };
+        }
+      }
+      if (settled) usage.push(settled);
       return { ok: true, structuredOutput: attempt.structuredOutput, usage, failure: null, reconciliationRequired: false };
     }
+
+    if (attempt.usage) usage.push(attempt.usage);
 
     const attemptFailure = attempt.failure;
     /* c8 ignore next -- unreachable: a non-ok attempt always carries a failure. */
@@ -728,6 +881,60 @@ interface OneBindingAttempt {
   readonly structuredOutput: JsonValue | null;
   readonly usage: AgenticProviderUsageRecord | null;
   readonly failure: AgenticProviderFailure | null;
+  /** True when a real charge exists that independent evidence could confirm. */
+  readonly reconcilable?: boolean;
+}
+
+/**
+ * Re-reads one charge from the provider that issued it, and attaches the result.
+ *
+ * Runs only after the charge is already durable, and only for a billed call.
+ * Every failure mode collapses to `unavailable` rather than throwing: failing to
+ * *confirm* a charge is not the same as failing to *record* one, and treating it
+ * as an execution failure would turn a bookkeeping gap into a mission failure.
+ */
+async function attachReconciliation(
+  record: AgenticProviderUsageRecord,
+  binding: AgenticProviderBinding,
+  adapter: AgenticProviderAdapter,
+  options: GovernedModelInvocationOptions,
+  clock: TemporalClock,
+): Promise<AgenticProviderReconciliation> {
+  if (!adapter.reconcile || record.providerRequestId === null) {
+    const reconciliation: AgenticProviderReconciliation = {
+      ...AGENTIC_RECONCILIATION_NOT_ATTEMPTED,
+      verdict: 'unavailable',
+      detail: adapter.reconcile
+        ? 'The provider returned no record id, so its charge cannot be independently re-read.'
+        : `Adapter "${adapter.adapterId}" exposes no billing reconciliation endpoint.`,
+      checkedAt: clock.nowInstant().toISOString(),
+    };
+    options.usageStore.recordReconciliation(record.providerCallKey, reconciliation);
+    return reconciliation;
+  }
+
+  const controller = new AbortController();
+  let reconciliation: AgenticProviderReconciliation;
+  try {
+    reconciliation = await adapter.reconcile({
+      binding,
+      providerRequestId: record.providerRequestId,
+      recordedCostMicros: record.monetaryCostMicros,
+      timeoutMs: Math.min(binding.timeoutMs, 30_000),
+      signal: controller.signal,
+    });
+  } catch (error) {
+    reconciliation = {
+      ...AGENTIC_RECONCILIATION_NOT_ATTEMPTED,
+      verdict: 'unavailable',
+      detail: redactText(
+        `Billing evidence could not be retrieved: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+      checkedAt: clock.nowInstant().toISOString(),
+    };
+  }
+  options.usageStore.recordReconciliation(record.providerCallKey, reconciliation);
+  return reconciliation;
 }
 
 async function invokeOneBinding(
@@ -992,6 +1199,7 @@ async function invokeOneBinding(
       fallbackDecision,
       fallbackFromBindingId: fallbackFrom,
       evidenceReferencesCited: fields.citations,
+      reconciliation: AGENTIC_RECONCILIATION_NOT_ATTEMPTED,
       recordedAt: clock.nowInstant().toISOString(),
     };
     // Durable before the worker can act on it. This ordering is the reason a
@@ -1003,6 +1211,7 @@ async function invokeOneBinding(
       structuredOutput: fields.structuredOutput,
       usage: record,
       failure: fields.typedError,
+      reconcilable: fields.typedError === null && record.monetaryCostMicros !== null,
     };
   };
 

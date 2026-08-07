@@ -586,6 +586,19 @@ export {
   collectCitations,
   invokeGovernedModel,
 } from './agenticModelProvider.js';
+export type {
+  AgenticBillingEvidenceType,
+  AgenticReconciliationVerdict,
+  AgenticProviderReconciliation,
+  AgenticProviderReconciliationRequest,
+} from './agenticModelProvider.js';
+export {
+  AGENTIC_RECONCILIATION_TOLERANCE_MICROS,
+  AGENTIC_RECONCILIATION_NOT_ATTEMPTED,
+  currencyToMicros,
+} from './agenticModelProvider.js';
+export type { OpenRouterAdapterOptions } from './adapters/openRouterModelAdapter.js';
+export { OPENROUTER_ADAPTER_ID, createOpenRouterModelAdapter } from './adapters/openRouterModelAdapter.js';
 export type { AgenticModelWorkerOptions } from './agenticModelWorker.js';
 export { createAgenticModelWorker } from './agenticModelWorker.js';
 export type { OllamaAdapterOptions } from './adapters/ollamaModelAdapter.js';

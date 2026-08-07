@@ -1,0 +1,538 @@
+/**
+ * Billed external provider cost authority — contract tests.
+ *
+ * Every test here runs against **recorded OpenRouter response shapes**, not a
+ * live provider. That is deliberate and is stated in the result artifact: these
+ * prove the fabric's *handling* of a billed charge, and only a live call can
+ * prove a charge occurred. Conflating the two is exactly how a system claims a
+ * financial capability it has never exercised.
+ *
+ * What they do prove, deterministically and for free:
+ *
+ *   - the credential is required, and never escapes into any observable value;
+ *   - routing is pinned, so the declared model and price are binding;
+ *   - a stated charge becomes `provider_reported` cost, and an absent one
+ *     becomes `null` rather than `0`;
+ *   - the charge is independently re-read, and a disagreement is reported as a
+ *     mismatch rather than smoothed away.
+ */
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import {
+  createOpenRouterModelAdapter,
+  OPENROUTER_ADAPTER_ID,
+} from '../src/adapters/openRouterModelAdapter.js';
+import {
+  AGENTIC_RECONCILIATION_TOLERANCE_MICROS,
+  createAgenticProviderBindingRegistry,
+  createInMemoryAgenticProviderUsageStore,
+  currencyToMicros,
+  invokeGovernedModel,
+  type AgenticGovernedModelRequest,
+  type AgenticProviderAdapter,
+  type AgenticProviderBinding,
+} from '../src/agenticModelProvider.js';
+import { agenticSchemaToJsonSchema, type AgenticOutputSchema } from '../src/agenticNodeSchema.js';
+import type { JsonValue } from '../src/types.js';
+
+/** Never a real credential. Long enough to exercise the redaction boundary. */
+const FAKE_KEY = 'sk-or-v1-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd';
+const UPSTREAM = ['deepseek'] as const;
+
+const SCHEMA: AgenticOutputSchema = {
+  kind: 'object',
+  fields: {
+    claims: {
+      kind: 'array',
+      items: {
+        kind: 'object',
+        fields: {
+          claimId: { kind: 'string', minLength: 1, maxLength: 64 },
+          statement: { kind: 'string', minLength: 1, maxLength: 600 },
+          confidence: { kind: 'enum', values: ['high', 'medium', 'low'] },
+          evidenceRefs: {
+            kind: 'array',
+            items: { kind: 'string', minLength: 1, maxLength: 200 },
+            minItems: 1,
+            maxItems: 8,
+          },
+        },
+      },
+      minItems: 1,
+      maxItems: 16,
+    },
+  },
+};
+
+const DOCUMENT: JsonValue = {
+  claims: [{ claimId: 'c1', statement: 'Operator owns plan authority.', confidence: 'high', evidenceRefs: ['ctx-1'] }],
+};
+
+/** A recorded OpenRouter chat-completions envelope. */
+function completionBody(overrides: Record<string, unknown> = {}): unknown {
+  return {
+    id: 'gen-abc123',
+    provider: 'DeepSeek',
+    model: 'deepseek/deepseek-v4-flash',
+    choices: [{ message: { content: JSON.stringify(DOCUMENT) }, finish_reason: 'stop' }],
+    usage: {
+      prompt_tokens: 1364,
+      completion_tokens: 740,
+      total_tokens: 2104,
+      cost: 0.00025108,
+      cost_details: { upstream_inference_cost: 0.00019 },
+    },
+    ...overrides,
+  };
+}
+
+/** A recorded OpenRouter generation-lookup envelope. */
+function generationBody(overrides: Record<string, unknown> = {}): unknown {
+  return {
+    data: {
+      id: 'gen-abc123',
+      total_cost: 0.00025108,
+      upstream_inference_cost: 0.00019,
+      provider_name: 'DeepSeek',
+      upstream_id: 'upstream-xyz',
+      tokens_prompt: 1364,
+      tokens_completion: 740,
+      ...overrides,
+    },
+  };
+}
+
+interface Captured {
+  readonly urls: string[];
+  readonly bodies: Record<string, unknown>[];
+  readonly headers: Record<string, string>[];
+}
+
+function stubFetch(
+  responder: (url: string) => { status?: number; body: unknown },
+  captured: Captured,
+): typeof fetch {
+  return (async (url: string, init: { body?: string; headers?: Record<string, string> } = {}) => {
+    captured.urls.push(url);
+    captured.headers.push(init.headers ?? {});
+    if (init.body) captured.bodies.push(JSON.parse(init.body) as Record<string, unknown>);
+    const { status = 200, body } = responder(url);
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      text: async () => (typeof body === 'string' ? body : JSON.stringify(body)),
+      json: async () => body,
+    };
+  }) as unknown as typeof fetch;
+}
+
+function newCaptured(): Captured {
+  return { urls: [], bodies: [], headers: [] };
+}
+
+function adapter(
+  responder: (url: string) => { status?: number; body: unknown },
+  captured: Captured = newCaptured(),
+): { adapter: AgenticProviderAdapter; captured: Captured } {
+  return {
+    adapter: createOpenRouterModelAdapter({
+      baseUrl: 'https://openrouter.ai',
+      apiKey: FAKE_KEY,
+      allowedUpstreamProviders: UPSTREAM,
+      fetchImpl: stubFetch(responder, captured),
+    }),
+    captured,
+  };
+}
+
+function binding(overrides: Partial<AgenticProviderBinding> = {}): AgenticProviderBinding {
+  return {
+    bindingId: 'external.openrouter.deepseek-v4-flash.judgment',
+    providerName: 'openrouter',
+    adapterId: OPENROUTER_ADAPTER_ID,
+    modelId: 'deepseek/deepseek-v4-flash',
+    enabled: true,
+    structuredOutputMode: 'json_schema',
+    maxContextTokens: 32_000,
+    maxOutputTokens: 1_024,
+    timeoutMs: 60_000,
+    pricing: {
+      costMode: 'provider_reported',
+      pricingRevision: null,
+      inputMicrosPerMillionTokens: null,
+      outputMicrosPerMillionTokens: null,
+      unpricedReason: null,
+    },
+    retryPolicy: { maxAttempts: 1, fallbackOnRateLimit: false },
+    fallbackBindingId: null,
+    dataHandlingClass: 'external_processor',
+    mode: 'live',
+    ...overrides,
+  };
+}
+
+function dispatch(): Parameters<AgenticProviderAdapter['invoke']>[0] {
+  return {
+    binding: binding(),
+    systemInstruction: 'Return only JSON matching the schema.',
+    userInput: '## CONTEXT_ID: ctx-1\nOperator owns plan authority.',
+    jsonSchema: agenticSchemaToJsonSchema(SCHEMA),
+    maxOutputTokens: 800,
+    timeoutMs: 30_000,
+    signal: new AbortController().signal,
+  };
+}
+
+describe('openrouter adapter construction', () => {
+  it('refuses to exist without a credential', () => {
+    assert.throws(
+      () => createOpenRouterModelAdapter({
+        baseUrl: 'https://openrouter.ai',
+        apiKey: '   ',
+        allowedUpstreamProviders: UPSTREAM,
+      }),
+      /requires an API key from secure configuration/,
+    );
+  });
+
+  it('refuses an unpinned route, because an unpinned route is an unpriced route', () => {
+    assert.throws(
+      () => createOpenRouterModelAdapter({
+        baseUrl: 'https://openrouter.ai',
+        apiKey: FAKE_KEY,
+        allowedUpstreamProviders: [],
+      }),
+      /explicit upstream provider allowlist/,
+    );
+  });
+
+  it('refuses a base URL carrying a path, query, fragment, or foreign scheme', () => {
+    for (const baseUrl of ['https://openrouter.ai/api/v1', 'https://openrouter.ai/?k=1']) {
+      assert.throws(
+        () => createOpenRouterModelAdapter({ baseUrl, apiKey: FAKE_KEY, allowedUpstreamProviders: UPSTREAM }),
+        /origin with no path/,
+      );
+    }
+    assert.throws(
+      () => createOpenRouterModelAdapter({
+        baseUrl: 'file://openrouter.ai',
+        apiKey: FAKE_KEY,
+        allowedUpstreamProviders: UPSTREAM,
+      }),
+      /must be http or https/,
+    );
+  });
+});
+
+describe('the request is pinned, priced, and reasoning-free', () => {
+  it('pins routing, requires parameters, and forbids silent re-homing', async () => {
+    const { adapter: openRouter, captured } = adapter(() => ({ body: completionBody() }));
+    await openRouter.invoke(dispatch());
+    const body = captured.bodies[0] as Record<string, Record<string, unknown>>;
+    assert.deepEqual(body.provider.only, ['deepseek']);
+    assert.equal(body.provider.allow_fallbacks, false, 'a re-homed request is a re-priced request');
+    assert.equal(body.provider.require_parameters, true, 'an endpoint ignoring the schema must not serve this');
+  });
+
+  it('asks the provider to state what it charged', async () => {
+    const { adapter: openRouter, captured } = adapter(() => ({ body: completionBody() }));
+    await openRouter.invoke(dispatch());
+    const body = captured.bodies[0] as Record<string, Record<string, unknown>>;
+    assert.equal(body.usage.include, true, 'without this there is no measured cost, only an estimate');
+  });
+
+  it('never requests hidden reasoning', async () => {
+    const { adapter: openRouter, captured } = adapter(() => ({ body: completionBody() }));
+    await openRouter.invoke(dispatch());
+    const body = captured.bodies[0] as Record<string, Record<string, unknown>>;
+    assert.equal(body.reasoning.exclude, true);
+  });
+
+  it('sends the closed schema as a strict json_schema response format', async () => {
+    const { adapter: openRouter, captured } = adapter(() => ({ body: completionBody() }));
+    await openRouter.invoke(dispatch());
+    const body = captured.bodies[0] as Record<string, Record<string, Record<string, unknown>>>;
+    assert.equal(body.response_format.type, 'json_schema');
+    assert.equal(body.response_format.json_schema.strict, true);
+    assert.equal((body.response_format.json_schema.schema as Record<string, unknown>).additionalProperties, false);
+  });
+});
+
+describe('measured monetary cost', () => {
+  it('records the charge the provider stated, in micros', async () => {
+    const { adapter: openRouter } = adapter(() => ({ body: completionBody() }));
+    const result = await openRouter.invoke(dispatch());
+    assert.equal(result.ok, true);
+    assert.equal(result.inputTokens, 1364);
+    assert.equal(result.outputTokens, 740);
+    // ceil(0.00025108 * 1e6) == 252
+    assert.equal(result.monetaryCostMicros, 252);
+    assert.equal(result.providerRequestId, 'gen-abc123');
+    assert.equal(result.finishReason, 'stop');
+  });
+
+  it('reports an absent charge as null, never as zero', async () => {
+    const { adapter: openRouter } = adapter(() => ({
+      body: completionBody({
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      }),
+    }));
+    const result = await openRouter.invoke(dispatch());
+    assert.equal(result.monetaryCostMicros, null, 'an unstated charge is unknown, not free');
+    assert.equal(result.inputTokens, 10);
+  });
+
+  it('never rounds a real sub-micro charge down to zero', () => {
+    assert.equal(currencyToMicros(0.0000004), 1, 'money that was spent must never read as zero');
+    assert.equal(currencyToMicros(0.00025108), 252, 'a genuine fraction of a micro rounds up');
+    // 0.000253 * 1e6 is 253.00000000000003 in binary floating point. Rounding
+    // that up would inflate an exact charge, so representation noise is absorbed.
+    assert.equal(currencyToMicros(0.000253), 253, 'float noise must not invent a micro');
+    assert.equal(currencyToMicros(0.000001), 1);
+    assert.equal(currencyToMicros(0), 0, 'an actual zero charge stays zero');
+    assert.equal(currencyToMicros(null), null);
+    assert.equal(currencyToMicros(-1), null, 'a negative charge is not a charge');
+    assert.equal(currencyToMicros(Number.NaN), null);
+  });
+});
+
+describe('independent billing reconciliation', () => {
+  it('matches the recorded charge against the provider\'s own generation record', async () => {
+    const { adapter: openRouter, captured } = adapter((url) =>
+      url.includes('/generation') ? { body: generationBody() } : { body: completionBody() });
+    const reconciliation = await openRouter.reconcile!({
+      binding: binding(),
+      providerRequestId: 'gen-abc123',
+      recordedCostMicros: 252,
+      timeoutMs: 10_000,
+      signal: new AbortController().signal,
+    });
+    assert.equal(reconciliation.evidenceType, 'provider_generation_lookup');
+    assert.equal(reconciliation.verdict, 'matched');
+    assert.equal(reconciliation.externalAmountMicros, 252);
+    assert.equal(reconciliation.deltaMicros, 0);
+    assert.equal(reconciliation.upstreamProvider, 'DeepSeek');
+    assert.equal(reconciliation.upstreamRequestId, 'upstream-xyz');
+    assert.equal(reconciliation.upstreamInferenceCostMicros, 190);
+    assert.match(captured.urls.at(-1) ?? '', /\/api\/v1\/generation\?id=gen-abc123$/);
+  });
+
+  it('tolerates only sub-micro rounding, and reports anything larger as a mismatch', async () => {
+    const withinTolerance = adapter((url) =>
+      url.includes('/generation') ? { body: generationBody({ total_cost: 0.000253 }) } : { body: completionBody() });
+    const near = await withinTolerance.adapter.reconcile!({
+      binding: binding(), providerRequestId: 'gen-abc123', recordedCostMicros: 252,
+      timeoutMs: 10_000, signal: new AbortController().signal,
+    });
+    assert.equal(Math.abs(near.deltaMicros ?? 99), AGENTIC_RECONCILIATION_TOLERANCE_MICROS);
+    assert.equal(near.verdict, 'matched');
+
+    const drifted = adapter((url) =>
+      url.includes('/generation') ? { body: generationBody({ total_cost: 0.0009 }) } : { body: completionBody() });
+    const far = await drifted.adapter.reconcile!({
+      binding: binding(), providerRequestId: 'gen-abc123', recordedCostMicros: 252,
+      timeoutMs: 10_000, signal: new AbortController().signal,
+    });
+    assert.equal(far.verdict, 'mismatched', 'a real billing disagreement must never be smoothed away');
+    assert.equal(far.externalAmountMicros, 900);
+    assert.equal(far.deltaMicros, 648);
+  });
+
+  it('reports unavailable rather than fabricating a match when the lookup fails', async () => {
+    const { adapter: openRouter } = adapter((url) =>
+      url.includes('/generation') ? { status: 404, body: {} } : { body: completionBody() });
+    const reconciliation = await openRouter.reconcile!({
+      binding: binding(), providerRequestId: 'gen-missing', recordedCostMicros: 252,
+      timeoutMs: 10_000, signal: new AbortController().signal,
+    });
+    assert.equal(reconciliation.verdict, 'unavailable');
+    assert.equal(reconciliation.externalAmountMicros, null);
+    assert.match(String(reconciliation.detail), /HTTP 404/);
+  });
+});
+
+describe('typed provider outcomes', () => {
+  const cases: Array<[number, string, boolean]> = [
+    [402, 'AGENTIC_PROVIDER_INSUFFICIENT_CREDIT', false],
+    [429, 'AGENTIC_PROVIDER_RATE_LIMITED', false],
+    [401, 'AGENTIC_PROVIDER_NOT_AUTHORIZED', false],
+    [500, 'AGENTIC_PROVIDER_HTTP_ERROR', false],
+  ];
+  for (const [status, code, outcomeUnknown] of cases) {
+    it(`classifies HTTP ${status} as ${code}`, async () => {
+      const { adapter: openRouter } = adapter(() => ({ status, body: { error: { message: 'x' } } }));
+      const result = await openRouter.invoke(dispatch());
+      assert.equal(result.ok, false);
+      assert.equal(result.failure?.code, code);
+      assert.equal(
+        result.failure?.outcomeUnknown,
+        outcomeUnknown,
+        'a refused request incurred no charge, so its outcome is known',
+      );
+    });
+  }
+
+  it('treats a 200 carrying an upstream error as decided, not unknown', async () => {
+    const { adapter: openRouter } = adapter(() => ({ body: { error: { message: 'upstream refused', code: 400 } } }));
+    const result = await openRouter.invoke(dispatch());
+    assert.equal(result.failure?.code, 'AGENTIC_PROVIDER_UPSTREAM_ERROR');
+    assert.equal(result.failure?.outcomeUnknown, false);
+  });
+
+  it('treats a cancelled in-flight call as an unknown outcome', async () => {
+    const controller = new AbortController();
+    const openRouter = createOpenRouterModelAdapter({
+      baseUrl: 'https://openrouter.ai',
+      apiKey: FAKE_KEY,
+      allowedUpstreamProviders: UPSTREAM,
+      fetchImpl: (async () => {
+        controller.abort();
+        throw new Error('aborted');
+      }) as unknown as typeof fetch,
+    });
+    const result = await openRouter.invoke({ ...dispatch(), signal: controller.signal });
+    assert.equal(result.failure?.code, 'AGENTIC_PROVIDER_CANCELLED_IN_FLIGHT');
+    assert.equal(result.failure?.outcomeUnknown, true, 'a charge may already have occurred');
+  });
+});
+
+describe('the credential never escapes', () => {
+  it('is sent only as an authorization header', async () => {
+    const { adapter: openRouter, captured } = adapter(() => ({ body: completionBody() }));
+    await openRouter.invoke(dispatch());
+    assert.equal(captured.headers[0]?.authorization, `Bearer ${FAKE_KEY}`);
+    assert.ok(!JSON.stringify(captured.bodies[0]).includes(FAKE_KEY), 'never in the request body');
+    assert.ok(!captured.urls[0]?.includes(FAKE_KEY), 'never in the URL');
+  });
+
+  it('is scrubbed from any diagnostic that could carry it', async () => {
+    const openRouter = createOpenRouterModelAdapter({
+      baseUrl: 'https://openrouter.ai',
+      apiKey: FAKE_KEY,
+      allowedUpstreamProviders: UPSTREAM,
+      // A transport that leaks the credential into its own error message is
+      // exactly the accident the redaction boundary exists to survive.
+      fetchImpl: (async () => {
+        throw new Error(`connect failed for Bearer ${FAKE_KEY}`);
+      }) as unknown as typeof fetch,
+    });
+    const result = await openRouter.invoke(dispatch());
+    assert.equal(result.ok, false);
+    assert.ok(!JSON.stringify(result).includes(FAKE_KEY), 'the credential must not survive into any result');
+  });
+});
+
+describe('end to end through the governed port', () => {
+  function harness(responder: (url: string) => { status?: number; body: unknown }): {
+    options: Parameters<typeof invokeGovernedModel>[1];
+    usageStore: ReturnType<typeof createInMemoryAgenticProviderUsageStore>;
+  } {
+    const usageStore = createInMemoryAgenticProviderUsageStore();
+    const { adapter: openRouter } = adapter(responder);
+    return {
+      options: {
+        registry: createAgenticProviderBindingRegistry([binding()]),
+        adapters: new Map<string, AgenticProviderAdapter>([[OPENROUTER_ADAPTER_ID, openRouter]]),
+        usageStore,
+      },
+      usageStore,
+    };
+  }
+
+  const request: AgenticGovernedModelRequest = {
+    missionId: 'm1',
+    planId: 'plan-1',
+    nodeId: 'N2',
+    idempotencyKey: 'm1:plan-1:N2',
+    capabilityId: 'architecture.analyze',
+    bindingId: 'external.openrouter.deepseek-v4-flash.judgment',
+    attempt: 1,
+    systemInstruction: 'Return only JSON matching the schema.',
+    taskStatement: 'State claims about the admitted evidence.',
+    admittedContext: [{
+      contextItemId: 'ctx-1',
+      sourceType: 'static_fixture',
+      sourceIdentity: 'architecture-contract.json',
+      scope: 'architecture_contract',
+      content: 'Operator owns plan authority.',
+    }],
+    outputSchema: SCHEMA,
+    evidenceRequirement: { minimumCitations: 1, citableContextIds: ['ctx-1'] },
+    maxInputTokens: 8_000,
+    maxOutputTokens: 800,
+    maxTotalTokens: 8_800,
+    maxCostMicros: null,
+    deadlineAt: new Date(Date.now() + 120_000).toISOString(),
+  };
+
+  it('persists a provider-reported charge with matched billing evidence', async () => {
+    const { options, usageStore } = harness((url) =>
+      url.includes('/generation') ? { body: generationBody() } : { body: completionBody() });
+    const outcome = await invokeGovernedModel(request, options);
+    assert.equal(outcome.ok, true);
+
+    const usage = outcome.usage[0];
+    assert.ok(usage);
+    assert.equal(usage.providerName, 'openrouter', 'the counterparty is who charged the account');
+    assert.equal(usage.modelId, 'deepseek/deepseek-v4-flash');
+    assert.equal(usage.mode, 'live');
+    assert.equal(usage.monetaryCostMicros, 252);
+    assert.equal(usage.monetaryCostSource, 'provider_reported');
+    assert.equal(usage.pricingRevision, null, 'a reported charge needs no price snapshot');
+    assert.equal(usage.totalTokens, 2104);
+    assert.equal(usage.reconciliation.verdict, 'matched');
+    assert.equal(usage.reconciliation.externalAmountMicros, 252);
+    assert.equal(usage.reconciliation.upstreamProvider, 'DeepSeek');
+
+    // The reconciliation is durable, not merely returned.
+    const durable = usageStore.read(usage.providerCallKey);
+    assert.equal(durable?.reconciliation.verdict, 'matched');
+  });
+
+  it('keeps the charge durable even when its billing evidence cannot be obtained', async () => {
+    const { options, usageStore } = harness((url) =>
+      url.includes('/generation') ? { status: 503, body: {} } : { body: completionBody() });
+    const outcome = await invokeGovernedModel(request, options);
+    assert.equal(outcome.ok, true, 'unconfirmed is not unrecorded');
+    const usage = outcome.usage[0];
+    assert.equal(usage?.monetaryCostMicros, 252, 'the charge stands on its own');
+    assert.equal(usage?.reconciliation.verdict, 'unavailable');
+    assert.equal(usageStore.read(usage!.providerCallKey)?.monetaryCostMicros, 252);
+  });
+
+  it('enforces the ceiling post-call and does not retry the charge', async () => {
+    const { options } = harness((url) =>
+      url.includes('/generation') ? { body: generationBody() } : { body: completionBody() });
+    const outcome = await invokeGovernedModel({ ...request, maxCostMicros: 100 }, options);
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.failure?.code, 'AGENTIC_PROVIDER_COST_CEILING_EXCEEDED');
+    assert.equal(outcome.usage.length, 1, 'a breached ceiling must not buy a second call');
+    assert.equal(outcome.usage[0]?.monetaryCostMicros, 252, 'the real charge is recorded, not the bound');
+  });
+
+  it('never purchases a recorded charge twice', async () => {
+    let completions = 0;
+    const { options } = harness((url) => {
+      if (url.includes('/generation')) return { body: generationBody() };
+      completions += 1;
+      return { body: completionBody() };
+    });
+    const first = await invokeGovernedModel(request, options);
+    assert.equal(first.ok, true);
+    const second = await invokeGovernedModel(request, options);
+    assert.equal(second.failure?.code, 'AGENTIC_PROVIDER_ALREADY_INVOKED');
+    assert.equal(second.reconciliationRequired, true);
+    assert.equal(completions, 1, 'a replay must never issue a second billed call');
+  });
+
+  it('persists no credential, prompt, or reasoning alongside the charge', async () => {
+    const { options } = harness((url) =>
+      url.includes('/generation') ? { body: generationBody() } : { body: completionBody() });
+    const outcome = await invokeGovernedModel(request, options);
+    const serialized = JSON.stringify(outcome.usage[0]);
+    assert.ok(!serialized.includes(FAKE_KEY));
+    assert.doesNotMatch(serialized, /Bearer /i);
+    assert.doesNotMatch(serialized, /State claims about the admitted evidence/);
+    assert.doesNotMatch(serialized, /thinking|reasoning_content/i);
+  });
+});
