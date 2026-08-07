@@ -276,11 +276,30 @@ describe('the request is pinned, priced, and reasoning-free', () => {
     assert.equal((captured.bodies[0] as Record<string, unknown>).seed, undefined);
   });
 
-  it('never requests hidden reasoning', async () => {
+  it('disables reasoning outright rather than merely hiding it', async () => {
+    // `exclude: true` would still generate, bill for, and spend the completion
+    // budget on reasoning tokens nobody ever sees — which is what truncated the
+    // first live billed document mid-string. `enabled: false` asks for none.
     const { adapter: openRouter, captured } = adapter(() => ({ body: completionBody() }));
     await openRouter.invoke(dispatch());
     const body = captured.bodies[0] as Record<string, Record<string, unknown>>;
-    assert.equal(body.reasoning.exclude, true);
+    assert.equal(body.reasoning.enabled, false, 'reasoning must be disabled, not merely excluded');
+    assert.equal(body.reasoning.exclude, undefined, 'hiding reasoning is not the same as not paying for it');
+  });
+
+  it('keeps structured output required while reasoning is disabled', async () => {
+    // The two must hold together: disabling reasoning must not become a route
+    // to a laxer output contract. The schema stays strict and closed.
+    const { adapter: openRouter, captured } = adapter(() => ({ body: completionBody() }));
+    await openRouter.invoke(dispatch());
+    const body = captured.bodies[0] as Record<string, Record<string, Record<string, unknown>>>;
+    assert.equal((body.reasoning as unknown as Record<string, unknown>).enabled, false);
+    assert.equal(body.response_format.type, 'json_schema');
+    assert.equal(body.response_format.json_schema.strict, true);
+    assert.equal((body.response_format.json_schema.schema as Record<string, unknown>).additionalProperties, false);
+    // `reasoning` stays a declared parameter of the request, so the pinned
+    // route must continue to support it under `require_parameters: true`.
+    assert.ok('reasoning' in body, 'reasoning remains an explicit request parameter');
   });
 
   it('sends the closed schema as a strict json_schema response format', async () => {

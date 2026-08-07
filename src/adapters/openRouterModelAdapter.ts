@@ -229,8 +229,24 @@ export function createOpenRouterModelAdapter(
               allow_fallbacks: false,
               require_parameters: true,
             },
-            // Hidden reasoning is never requested and never stored.
-            reasoning: { exclude: true },
+            // Reasoning is **disabled**, not merely hidden.
+            //
+            // `exclude: true` means "generate reasoning, do not return it": the
+            // tokens are still produced, still consume `max_tokens`, and are
+            // still billed. On a reasoning-capable model that silently spends
+            // the completion budget on text nobody ever sees, and then truncates
+            // the answer that was actually wanted — the first live billed run
+            // returned JSON cut off mid-string at character 252 of a 1 024-token
+            // budget, having paid for roughly nine hundred discarded tokens.
+            //
+            // `enabled: false` asks the model not to reason at all. This node
+            // does not need deliberation: it maps admitted evidence onto a
+            // closed schema, and the answer is checked by an independent
+            // verifier rather than trusted for its introspection. Disabling
+            // reasoning is therefore both cheaper and more likely to produce a
+            // complete document — and it remains the case that no hidden
+            // reasoning is ever requested, returned, or stored.
+            reasoning: { enabled: false },
             temperature: 0,
             max_tokens: dispatch.maxOutputTokens,
             ...(dispatch.binding.structuredOutputMode === 'json_schema'
