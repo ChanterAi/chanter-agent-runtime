@@ -591,10 +591,18 @@ export type {
   AgenticReconciliationVerdict,
   AgenticProviderReconciliation,
   AgenticProviderReconciliationRequest,
+  AgenticBillingReconciliationOutcome,
+  AgenticBillingReconciliationSummary,
+  ReconcileRecordedChargesOptions,
 } from './agenticModelProvider.js';
 export {
   AGENTIC_RECONCILIATION_TOLERANCE_MICROS,
   AGENTIC_RECONCILIATION_NOT_ATTEMPTED,
+  AGENTIC_RECONCILIATION_INLINE_MAX_ATTEMPTS,
+  AGENTIC_RECONCILIATION_STANDALONE_MAX_ATTEMPTS,
+  AGENTIC_RECONCILIATION_RETRY_BASE_MS,
+  AGENTIC_RECONCILIATION_RETRY_CEILING_MS,
+  reconcileRecordedCharges,
   currencyToMicros,
 } from './agenticModelProvider.js';
 export type { OpenRouterAdapterOptions } from './adapters/openRouterModelAdapter.js';

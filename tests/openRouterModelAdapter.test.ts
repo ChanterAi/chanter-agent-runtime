@@ -28,6 +28,7 @@ import {
   createInMemoryAgenticProviderUsageStore,
   currencyToMicros,
   invokeGovernedModel,
+  reconcileRecordedCharges,
   type AgenticGovernedModelRequest,
   type AgenticProviderAdapter,
   type AgenticProviderBinding,
@@ -173,6 +174,32 @@ function binding(overrides: Partial<AgenticProviderBinding> = {}): AgenticProvid
     fallbackBindingId: null,
     dataHandlingClass: 'external_processor',
     mode: 'live',
+    ...overrides,
+  };
+}
+
+/**
+ * A reconciliation request with the waits stubbed out.
+ *
+ * The backoff schedule is recorded rather than slept through, so a test can
+ * prove the *sequence* of lookups — and that it stayed bounded — in
+ * milliseconds instead of the seconds the real schedule implies.
+ */
+function reconcileRequest(
+  overrides: Partial<Parameters<NonNullable<AgenticProviderAdapter['reconcile']>>[0]> = {},
+  waits: number[] = [],
+): Parameters<NonNullable<AgenticProviderAdapter['reconcile']>>[0] {
+  return {
+    binding: binding(),
+    providerRequestId: 'gen-abc123',
+    recordedCostMicros: 252,
+    timeoutMs: 10_000,
+    maxAttempts: 1,
+    retryDelayMs: 500,
+    wait: async (milliseconds: number) => {
+      waits.push(milliseconds);
+    },
+    signal: new AbortController().signal,
     ...overrides,
   };
 }
@@ -354,15 +381,10 @@ describe('independent billing reconciliation', () => {
   it('matches the recorded charge against the provider\'s own generation record', async () => {
     const { adapter: openRouter, captured } = adapter((url) =>
       url.includes('/generation') ? { body: generationBody() } : { body: completionBody() });
-    const reconciliation = await openRouter.reconcile!({
-      binding: binding(),
-      providerRequestId: 'gen-abc123',
-      recordedCostMicros: 252,
-      timeoutMs: 10_000,
-      signal: new AbortController().signal,
-    });
+    const reconciliation = await openRouter.reconcile!(reconcileRequest());
     assert.equal(reconciliation.evidenceType, 'provider_generation_lookup');
     assert.equal(reconciliation.verdict, 'matched');
+    assert.equal(reconciliation.attempts, 1, 'a record that is already there needs exactly one lookup');
     assert.equal(reconciliation.externalAmountMicros, 252);
     assert.equal(reconciliation.deltaMicros, 0);
     assert.equal(reconciliation.upstreamProvider, 'DeepSeek');
@@ -374,19 +396,13 @@ describe('independent billing reconciliation', () => {
   it('tolerates only sub-micro rounding, and reports anything larger as a mismatch', async () => {
     const withinTolerance = adapter((url) =>
       url.includes('/generation') ? { body: generationBody({ total_cost: 0.000253 }) } : { body: completionBody() });
-    const near = await withinTolerance.adapter.reconcile!({
-      binding: binding(), providerRequestId: 'gen-abc123', recordedCostMicros: 252,
-      timeoutMs: 10_000, signal: new AbortController().signal,
-    });
+    const near = await withinTolerance.adapter.reconcile!(reconcileRequest());
     assert.equal(Math.abs(near.deltaMicros ?? 99), AGENTIC_RECONCILIATION_TOLERANCE_MICROS);
     assert.equal(near.verdict, 'matched');
 
     const drifted = adapter((url) =>
       url.includes('/generation') ? { body: generationBody({ total_cost: 0.0009 }) } : { body: completionBody() });
-    const far = await drifted.adapter.reconcile!({
-      binding: binding(), providerRequestId: 'gen-abc123', recordedCostMicros: 252,
-      timeoutMs: 10_000, signal: new AbortController().signal,
-    });
+    const far = await drifted.adapter.reconcile!(reconcileRequest());
     assert.equal(far.verdict, 'mismatched', 'a real billing disagreement must never be smoothed away');
     assert.equal(far.externalAmountMicros, 900);
     assert.equal(far.deltaMicros, 648);
@@ -395,13 +411,109 @@ describe('independent billing reconciliation', () => {
   it('reports unavailable rather than fabricating a match when the lookup fails', async () => {
     const { adapter: openRouter } = adapter((url) =>
       url.includes('/generation') ? { status: 404, body: {} } : { body: completionBody() });
-    const reconciliation = await openRouter.reconcile!({
-      binding: binding(), providerRequestId: 'gen-missing', recordedCostMicros: 252,
-      timeoutMs: 10_000, signal: new AbortController().signal,
-    });
+    const reconciliation = await openRouter.reconcile!(
+      reconcileRequest({ providerRequestId: 'gen-missing' }),
+    );
     assert.equal(reconciliation.verdict, 'unavailable');
     assert.equal(reconciliation.externalAmountMicros, null);
     assert.match(String(reconciliation.detail), /HTTP 404/);
+  });
+
+  /**
+   * The defect that lost both verdicts on the first live billed run.
+   *
+   * OpenRouter writes its generation record *after* the completion returns, so
+   * the lookup that fired three milliseconds later got a 404 for a generation
+   * that had genuinely been billed. A single-shot lookup cannot tell "not yet"
+   * from "never", and the charge was left permanently unconfirmed.
+   */
+  it('polls past the provider\'s eventual consistency instead of giving up on the first 404', async () => {
+    const waits: number[] = [];
+    let generationLookups = 0;
+    const { adapter: openRouter, captured } = adapter((url) => {
+      if (!url.includes('/generation')) return { body: completionBody() };
+      generationLookups += 1;
+      // The record materializes on the third ask, exactly as it does live.
+      return generationLookups < 3 ? { status: 404, body: {} } : { body: generationBody() };
+    });
+
+    const reconciliation = await openRouter.reconcile!(reconcileRequest({ maxAttempts: 5 }, waits));
+
+    assert.equal(reconciliation.verdict, 'matched', 'a late record is still the provider\'s own evidence');
+    assert.equal(reconciliation.attempts, 3, 'the polling count is reported, not inferred');
+    assert.equal(reconciliation.externalAmountMicros, 252);
+    assert.deepEqual(waits, [500, 1_000], 'backoff doubles, and only between attempts');
+    assert.equal(captured.urls.length, 3, 'every lookup is a GET against the generation endpoint');
+    assert.ok(
+      captured.bodies.length === 0,
+      'reconciliation must never send a request body — a POST here would be an inference call',
+    );
+  });
+
+  it('stops asking at the declared bound rather than waiting forever', async () => {
+    const waits: number[] = [];
+    let generationLookups = 0;
+    const { adapter: openRouter } = adapter((url) => {
+      if (!url.includes('/generation')) return { body: completionBody() };
+      generationLookups += 1;
+      return { status: 404, body: {} };
+    });
+
+    const reconciliation = await openRouter.reconcile!(reconcileRequest({ maxAttempts: 4 }, waits));
+
+    assert.equal(reconciliation.verdict, 'unavailable', 'an unconfirmable charge fails closed');
+    assert.equal(reconciliation.attempts, 4);
+    assert.equal(generationLookups, 4, 'the bound is a hard ceiling on provider lookups');
+    // Doubling is capped, so a longer budget cannot become an unbounded wait.
+    assert.deepEqual(waits, [500, 1_000, 2_000]);
+    assert.match(String(reconciliation.detail), /not yet available after 4 lookup\(s\)/);
+  });
+
+  it('does not spend the polling budget on an answer that will not change', async () => {
+    let generationLookups = 0;
+    const { adapter: openRouter } = adapter((url) => {
+      if (!url.includes('/generation')) return { body: completionBody() };
+      generationLookups += 1;
+      return { status: 403, body: {} };
+    });
+
+    const reconciliation = await openRouter.reconcile!(reconcileRequest({ maxAttempts: 8 }));
+
+    assert.equal(reconciliation.verdict, 'unavailable');
+    assert.equal(generationLookups, 1, 'a refusal is decided; re-asking it eight times proves nothing');
+    assert.equal(reconciliation.attempts, 1);
+    assert.match(String(reconciliation.detail), /HTTP 403/);
+  });
+
+  it('treats a record whose charge has not settled as not-yet rather than as zero', async () => {
+    let generationLookups = 0;
+    const { adapter: openRouter } = adapter((url) => {
+      if (!url.includes('/generation')) return { body: completionBody() };
+      generationLookups += 1;
+      return generationLookups < 2
+        ? { body: generationBody({ total_cost: null }) }
+        : { body: generationBody() };
+    });
+
+    const reconciliation = await openRouter.reconcile!(reconcileRequest({ maxAttempts: 3 }));
+
+    assert.equal(reconciliation.verdict, 'matched');
+    assert.equal(reconciliation.attempts, 2);
+    assert.equal(reconciliation.externalAmountMicros, 252, 'the settled charge, not an assumed zero');
+  });
+
+  it('never lets a cancelled reconciliation invent a verdict', async () => {
+    const cancelled = new AbortController();
+    cancelled.abort();
+    const { adapter: openRouter, captured } = adapter(() => ({ body: generationBody() }));
+
+    const reconciliation = await openRouter.reconcile!(
+      reconcileRequest({ maxAttempts: 5, signal: cancelled.signal }),
+    );
+
+    assert.equal(reconciliation.verdict, 'unavailable');
+    assert.equal(reconciliation.attempts, 0);
+    assert.equal(captured.urls.length, 0, 'a cancelled lookup reaches the provider zero times');
   });
 });
 
@@ -645,5 +757,217 @@ describe('end to end through the governed port', () => {
     assert.doesNotMatch(serialized, /Bearer /i);
     assert.doesNotMatch(serialized, /State claims about the admitted evidence/);
     assert.doesNotMatch(serialized, /thinking|reasoning_content/i);
+  });
+
+  /**
+   * Recovering a charge whose evidence the inline attempt could not obtain.
+   *
+   * This is the exact live failure: the completion succeeded, the charge and its
+   * generation id became durable, and every inline lookup raced the provider's
+   * bookkeeping and lost. The money is recorded and unconfirmed, the mission
+   * cannot be replayed to try again, and the only correct move is to ask the
+   * provider later — from durable state, without buying anything.
+   */
+  describe('standalone reconciliation over durable charges', () => {
+    /** A charge recorded live, whose inline reconciliation exhausted its budget. */
+    async function unconfirmedCharge(): Promise<{
+      readonly usageStore: ReturnType<typeof createInMemoryAgenticProviderUsageStore>;
+      readonly providerCallKey: string;
+      readonly completions: () => number;
+      readonly generationLookups: () => number;
+      readonly recordFound: () => void;
+      readonly registry: ReturnType<typeof createAgenticProviderBindingRegistry>;
+      readonly adapters: ReadonlyMap<string, AgenticProviderAdapter>;
+    }> {
+      let completions = 0;
+      let generationLookups = 0;
+      let recordExists = false;
+      const usageStore = createInMemoryAgenticProviderUsageStore();
+      const { adapter: openRouter } = adapter((url) => {
+        if (url.includes('/generation')) {
+          generationLookups += 1;
+          return recordExists ? { body: generationBody() } : { status: 404, body: {} };
+        }
+        completions += 1;
+        return { body: completionBody() };
+      });
+      const registry = createAgenticProviderBindingRegistry([binding()]);
+      const adapters = new Map<string, AgenticProviderAdapter>([[OPENROUTER_ADAPTER_ID, openRouter]]);
+
+      const outcome = await invokeGovernedModel(request, {
+        registry,
+        adapters,
+        usageStore,
+        reconciliationWait: async () => {},
+      });
+      assert.equal(outcome.ok, true);
+      const usage = outcome.usage[0];
+      assert.ok(usage);
+      assert.equal(usage.monetaryCostMicros, 252, 'the charge is real and durable');
+      assert.equal(usage.reconciliation.verdict, 'unavailable', 'the inline attempt lost the race');
+      assert.ok(usage.providerRequestId, 'the generation id must survive for a later lookup');
+
+      const inlineLookups = generationLookups;
+      generationLookups = 0;
+      assert.ok(inlineLookups > 0);
+      return {
+        usageStore,
+        providerCallKey: usage.providerCallKey,
+        completions: () => completions,
+        generationLookups: () => generationLookups,
+        recordFound: () => {
+          recordExists = true;
+        },
+        registry,
+        adapters,
+      };
+    }
+
+    it('confirms a charge the inline attempt could not, without buying anything', async () => {
+      const charge = await unconfirmedCharge();
+      charge.recordFound();
+
+      const summary = await reconcileRecordedCharges(
+        [charge.usageStore.read(charge.providerCallKey)!],
+        {
+          registry: charge.registry,
+          adapters: charge.adapters,
+          usageStore: charge.usageStore,
+          wait: async () => {},
+        },
+      );
+
+      assert.equal(summary.verdict, 'matched');
+      assert.equal(summary.chargesConsidered, 1);
+      assert.equal(summary.chargesConfirmed, 1);
+      assert.equal(summary.chargesUnconfirmed, 0);
+      assert.equal(summary.lookupAttempts, 1, 'the polling count is reported');
+      assert.equal(summary.inferenceCallsIssued, 0);
+      assert.equal(charge.completions(), 1, 'reconciliation must never issue a second inference call');
+
+      // Durable, not merely returned — a later reader sees the confirmation.
+      const durable = charge.usageStore.read(charge.providerCallKey);
+      assert.equal(durable?.reconciliation.verdict, 'matched');
+      assert.equal(durable?.reconciliation.externalAmountMicros, 252);
+      assert.equal(durable?.monetaryCostMicros, 252, 'the recorded charge is unchanged');
+      assert.equal(durable?.providerRequestId, 'gen-abc123', 'provider identity is preserved');
+      assert.equal(durable?.totalTokens, 2104, 'token evidence is preserved');
+      assert.ok(durable?.rawResponseHash, 'output hashes are preserved');
+    });
+
+    it('re-running it costs nothing and cannot re-purchase a call', async () => {
+      const charge = await unconfirmedCharge();
+      charge.recordFound();
+      const options = {
+        registry: charge.registry,
+        adapters: charge.adapters,
+        usageStore: charge.usageStore,
+        wait: async () => {},
+      };
+
+      const first = await reconcileRecordedCharges(
+        [charge.usageStore.read(charge.providerCallKey)!], options);
+      const lookupsAfterFirst = charge.generationLookups();
+      // The restart: the same pass, over the same durable state, from scratch.
+      const second = await reconcileRecordedCharges(
+        [charge.usageStore.read(charge.providerCallKey)!], options);
+
+      assert.equal(first.verdict, 'matched');
+      assert.equal(second.verdict, 'matched', 'a restart reaches the same conclusion');
+      assert.equal(second.outcomes[0]?.alreadySettled, true, 'a settled charge is not re-read');
+      assert.equal(second.lookupAttempts, 0, 'nothing is asked twice once it is answered');
+      assert.equal(charge.generationLookups(), lookupsAfterFirst);
+      assert.equal(charge.completions(), 1, 'no restart may cause a second charge');
+    });
+
+    it('leaves an unconfirmable charge unconfirmed rather than assuming it was right', async () => {
+      const charge = await unconfirmedCharge();
+      // The record never materializes.
+      const summary = await reconcileRecordedCharges(
+        [charge.usageStore.read(charge.providerCallKey)!],
+        {
+          registry: charge.registry,
+          adapters: charge.adapters,
+          usageStore: charge.usageStore,
+          maxAttempts: 3,
+          wait: async () => {},
+        },
+      );
+
+      assert.equal(summary.verdict, 'unavailable', 'fail closed: no evidence is not a match');
+      assert.equal(summary.chargesConfirmed, 0);
+      assert.equal(summary.chargesUnconfirmed, 1);
+      assert.equal(summary.lookupAttempts, 3, 'bounded, and the bound is what was asked for');
+      assert.equal(charge.completions(), 1);
+      assert.equal(
+        charge.usageStore.read(charge.providerCallKey)?.monetaryCostMicros,
+        252,
+        'an unconfirmed charge is still a recorded charge',
+      );
+    });
+
+    it('never polls a real billing disagreement away', async () => {
+      const charge = await unconfirmedCharge();
+      charge.usageStore.recordReconciliation(charge.providerCallKey, {
+        evidenceType: 'provider_generation_lookup',
+        verdict: 'mismatched',
+        attempts: 1,
+        externalAmountMicros: 900,
+        deltaMicros: 648,
+        upstreamProvider: 'DeepSeek',
+        upstreamRequestId: 'upstream-xyz',
+        upstreamInferenceCostMicros: 190,
+        detail: 'The provider\'s own record differs from the recorded charge by 648 micros.',
+        checkedAt: new Date().toISOString(),
+      });
+      charge.recordFound();
+
+      const summary = await reconcileRecordedCharges(
+        [charge.usageStore.read(charge.providerCallKey)!],
+        {
+          registry: charge.registry,
+          adapters: charge.adapters,
+          usageStore: charge.usageStore,
+          wait: async () => {},
+        },
+      );
+
+      assert.equal(summary.verdict, 'mismatched', 'a disagreement is escalated, never retried into a match');
+      assert.equal(summary.lookupAttempts, 0);
+      assert.equal(charge.generationLookups(), 0);
+    });
+
+    it('reports a charge whose binding is gone as unconfirmable, not as fine', async () => {
+      const charge = await unconfirmedCharge();
+      const summary = await reconcileRecordedCharges(
+        [charge.usageStore.read(charge.providerCallKey)!],
+        {
+          registry: createAgenticProviderBindingRegistry([]),
+          adapters: charge.adapters,
+          usageStore: charge.usageStore,
+          wait: async () => {},
+        },
+      );
+      assert.equal(summary.verdict, 'unavailable');
+      assert.equal(summary.lookupAttempts, 0);
+      assert.match(String(summary.outcomes[0]?.reconciliation.detail), /no longer registered/);
+    });
+
+    it('considers only calls that actually cost money', async () => {
+      const charge = await unconfirmedCharge();
+      const record = charge.usageStore.read(charge.providerCallKey)!;
+      const summary = await reconcileRecordedCharges(
+        [{ ...record, monetaryCostMicros: null, monetaryCostSource: 'unpriced_local_compute' }],
+        {
+          registry: charge.registry,
+          adapters: charge.adapters,
+          usageStore: charge.usageStore,
+          wait: async () => {},
+        },
+      );
+      assert.equal(summary.chargesConsidered, 0, 'an unbilled call is not a charge');
+      assert.equal(summary.verdict, 'not_attempted');
+      assert.equal(charge.generationLookups(), 0);
+    });
   });
 });

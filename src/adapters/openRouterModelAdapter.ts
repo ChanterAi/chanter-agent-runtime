@@ -69,6 +69,7 @@ import type {
 } from '../agenticModelProvider.js';
 import {
   AGENTIC_RECONCILIATION_NOT_ATTEMPTED,
+  AGENTIC_RECONCILIATION_RETRY_CEILING_MS,
   AGENTIC_RECONCILIATION_TOLERANCE_MICROS,
   currencyToMicros,
 } from '../agenticModelProvider.js';
@@ -377,82 +378,146 @@ export function createOpenRouterModelAdapter(
      * A pure read against a different endpoint, keyed by the generation id the
      * invocation returned. It cannot produce a charge, and any failure to obtain
      * it yields `unavailable` — never a fabricated match.
+     *
+     * ## Why this polls
+     *
+     * The generation record is written **after** the completion returns. A
+     * lookup issued immediately therefore races OpenRouter's own bookkeeping and
+     * legitimately finds nothing: the first live billed run asked three
+     * milliseconds after recording each charge and got `HTTP 404` twice, for two
+     * generations that had genuinely been billed.
+     *
+     * So `404` here does not mean "no such generation". It means "not yet", and
+     * the only way to tell those apart is to ask again, a bounded number of
+     * times, and then stop. `429` and `5xx` are transient for the same reason.
+     * Everything else — `401`, `403`, any other `4xx` — is a decided answer that
+     * re-asking cannot change, and is returned immediately rather than burning
+     * the whole budget on a refusal that will keep being a refusal.
+     *
+     * A record that exists but carries no `total_cost` is also treated as "not
+     * yet": the row is created before the cost field settles, and a cost that
+     * has not settled is not evidence of what was charged.
      */
     async reconcile(
       request: AgenticProviderReconciliationRequest,
     ): Promise<AgenticProviderReconciliation> {
       const url = new URL(generationUrl.toString());
       url.searchParams.set('id', request.providerRequestId);
-      const timeout = new AbortController();
-      const timer = setTimeout(() => timeout.abort(), request.timeoutMs);
-      const cancel = (): void => timeout.abort();
-      request.signal.addEventListener('abort', cancel, { once: true });
-      const checkedAt = new Date().toISOString();
+      const maxAttempts = Math.max(1, Math.trunc(request.maxAttempts));
+      let attempts = 0;
+      let lastDetail = 'The generation lookup was never attempted.';
 
-      try {
-        const response = await doFetch(url.toString(), {
-          method: 'GET',
-          headers: headers(),
-          signal: timeout.signal,
-        });
-        if (!response.ok) {
-          return {
-            ...AGENTIC_RECONCILIATION_NOT_ATTEMPTED,
-            evidenceType: 'provider_generation_lookup',
-            verdict: 'unavailable',
-            detail: `The generation lookup returned HTTP ${response.status}.`,
-            checkedAt,
-          };
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        // A cancelled reconciliation stops asking. It never fabricates a
+        // verdict, and it reports how far it got.
+        if (request.signal.aborted) {
+          lastDetail = 'The billing lookup was cancelled before the provider record could be confirmed.';
+          break;
         }
-        const body = (await response.json()) as { data?: OpenRouterGeneration };
-        const generation = body.data ?? {};
-        const externalAmountMicros = currencyToMicros(
-          typeof generation.total_cost === 'number' ? generation.total_cost : null,
-        );
-        const recorded = request.recordedCostMicros;
-        const deltaMicros = externalAmountMicros !== null && recorded !== null
-          ? externalAmountMicros - recorded
-          : null;
-        const verdict = deltaMicros === null
-          ? 'unavailable'
-          : Math.abs(deltaMicros) <= AGENTIC_RECONCILIATION_TOLERANCE_MICROS
-            ? 'matched'
-            : 'mismatched';
+        if (attempt > 0) {
+          const delay = Math.min(
+            request.retryDelayMs * 2 ** (attempt - 1),
+            AGENTIC_RECONCILIATION_RETRY_CEILING_MS,
+          );
+          await request.wait(delay);
+        }
 
-        return {
-          evidenceType: 'provider_generation_lookup',
-          verdict,
-          externalAmountMicros,
-          deltaMicros,
-          upstreamProvider: stringOrNull(generation.provider_name),
-          upstreamRequestId: stringOrNull(generation.upstream_id),
-          // Provenance only. This is what the counterparty paid, not what
-          // CHANTER was charged, and it is never used as the spend figure.
-          upstreamInferenceCostMicros: currencyToMicros(
-            typeof generation.upstream_inference_cost === 'number'
-              ? generation.upstream_inference_cost
-              : null,
-          ),
-          detail: verdict === 'mismatched'
-            ? `The provider's own record differs from the recorded charge by ${deltaMicros} micros.`
-            : null,
-          checkedAt,
-        };
-      } catch (error) {
-        return {
-          ...AGENTIC_RECONCILIATION_NOT_ATTEMPTED,
-          evidenceType: 'provider_generation_lookup',
-          verdict: 'unavailable',
-          detail: safeProviderFailureMessage(
+        const timeout = new AbortController();
+        const timer = setTimeout(() => timeout.abort(), request.timeoutMs);
+        const cancel = (): void => timeout.abort();
+        request.signal.addEventListener('abort', cancel, { once: true });
+        attempts += 1;
+
+        try {
+          const response = await doFetch(url.toString(), {
+            method: 'GET',
+            headers: headers(),
+            signal: timeout.signal,
+          });
+
+          if (!response.ok) {
+            const retryable = response.status === 404 || response.status === 429 || response.status >= 500;
+            lastDetail = response.status === 404
+              ? `The provider's generation record was not yet available after ${attempts} lookup(s) (HTTP 404).`
+              : `The generation lookup returned HTTP ${response.status}.`;
+            if (!retryable) {
+              return {
+                ...AGENTIC_RECONCILIATION_NOT_ATTEMPTED,
+                evidenceType: 'provider_generation_lookup',
+                verdict: 'unavailable',
+                attempts,
+                detail: lastDetail,
+                checkedAt: new Date().toISOString(),
+              };
+            }
+            continue;
+          }
+
+          const body = (await response.json()) as { data?: OpenRouterGeneration };
+          const generation = body.data ?? {};
+          const externalAmountMicros = currencyToMicros(
+            typeof generation.total_cost === 'number' ? generation.total_cost : null,
+          );
+          if (externalAmountMicros === null) {
+            // The row exists but its cost has not settled. Same class of
+            // "not yet" as a 404, and treated the same way.
+            lastDetail = `The provider's record carried no settled charge after ${attempts} lookup(s).`;
+            continue;
+          }
+
+          const recorded = request.recordedCostMicros;
+          const deltaMicros = recorded !== null ? externalAmountMicros - recorded : null;
+          const verdict = deltaMicros === null
+            ? 'unavailable'
+            : Math.abs(deltaMicros) <= AGENTIC_RECONCILIATION_TOLERANCE_MICROS
+              ? 'matched'
+              : 'mismatched';
+
+          return {
+            evidenceType: 'provider_generation_lookup',
+            verdict,
+            attempts,
+            externalAmountMicros,
+            deltaMicros,
+            upstreamProvider: stringOrNull(generation.provider_name),
+            upstreamRequestId: stringOrNull(generation.upstream_id),
+            // Provenance only. This is what the counterparty paid, not what
+            // CHANTER was charged, and it is never used as the spend figure.
+            upstreamInferenceCostMicros: currencyToMicros(
+              typeof generation.upstream_inference_cost === 'number'
+                ? generation.upstream_inference_cost
+                : null,
+            ),
+            detail: verdict === 'mismatched'
+              ? `The provider's own record differs from the recorded charge by ${deltaMicros} micros.`
+              : verdict === 'unavailable'
+                ? 'The provider stated a charge, but this fabric recorded none to compare it against.'
+                : null,
+            checkedAt: new Date().toISOString(),
+          };
+        } catch (error) {
+          // A transport failure on a *read* costs nothing and may well be
+          // transient, so it consumes an attempt rather than the whole budget.
+          lastDetail = safeProviderFailureMessage(
             `The generation lookup failed: ${error instanceof Error ? error.message : String(error)}`,
             protectedValues,
-          ),
-          checkedAt,
-        };
-      } finally {
-        clearTimeout(timer);
-        request.signal.removeEventListener('abort', cancel);
+          );
+        } finally {
+          clearTimeout(timer);
+          request.signal.removeEventListener('abort', cancel);
+        }
       }
+
+      // Bounded means bounded. The charge stays recorded and unconfirmed, which
+      // is the honest state — and the standalone pass can ask again later.
+      return {
+        ...AGENTIC_RECONCILIATION_NOT_ATTEMPTED,
+        evidenceType: 'provider_generation_lookup',
+        verdict: 'unavailable',
+        attempts,
+        detail: lastDetail,
+        checkedAt: new Date().toISOString(),
+      };
     },
   };
 }

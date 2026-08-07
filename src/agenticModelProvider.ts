@@ -323,9 +323,39 @@ export type AgenticReconciliationVerdict =
  */
 export const AGENTIC_RECONCILIATION_TOLERANCE_MICROS = 1;
 
+/**
+ * How many times a lookup may re-ask before it gives up.
+ *
+ * A provider's billing record is written *after* the completion returns, so the
+ * first lookup races the provider's own bookkeeping and legitimately finds
+ * nothing. Re-asking is therefore part of reading the record correctly, not a
+ * retry of a failed operation — and it must be bounded, because "keep asking"
+ * against a record that will never exist is an unbounded wait dressed as
+ * diligence.
+ *
+ * The inline budget is deliberately small: it runs on the node's critical path
+ * after a charge is already durable, and a charge that stays unconfirmed for a
+ * few seconds is recoverable by the standalone pass, whereas a node that hangs
+ * for a minute confirming bookkeeping is not.
+ */
+export const AGENTIC_RECONCILIATION_INLINE_MAX_ATTEMPTS = 5;
+/** The standalone pass runs off the critical path, so it can afford to wait. */
+export const AGENTIC_RECONCILIATION_STANDALONE_MAX_ATTEMPTS = 8;
+/** First backoff step. Each subsequent wait doubles, capped by the ceiling. */
+export const AGENTIC_RECONCILIATION_RETRY_BASE_MS = 500;
+export const AGENTIC_RECONCILIATION_RETRY_CEILING_MS = 4_000;
+
 export interface AgenticProviderReconciliation {
   readonly evidenceType: AgenticBillingEvidenceType;
   readonly verdict: AgenticReconciliationVerdict;
+  /**
+   * How many lookups were actually issued to reach this verdict.
+   *
+   * Reported rather than inferred: it is the only way to tell a record that was
+   * there immediately from one that took four polls, and it is the number that
+   * proves the polling stayed bounded. `0` means no lookup was attempted at all.
+   */
+  readonly attempts: number;
   /** The provider's own authoritative charge for this generation, in micros. */
   readonly externalAmountMicros: number | null;
   /** `external − recorded`. `null` when either side is absent. */
@@ -350,6 +380,7 @@ export interface AgenticProviderReconciliation {
 export const AGENTIC_RECONCILIATION_NOT_ATTEMPTED: AgenticProviderReconciliation = Object.freeze({
   evidenceType: 'none',
   verdict: 'not_attempted',
+  attempts: 0,
   externalAmountMicros: null,
   deltaMicros: null,
   upstreamProvider: null,
@@ -489,7 +520,21 @@ export interface AgenticProviderReconciliationRequest {
   readonly providerRequestId: string;
   /** What this fabric durably recorded, so the adapter can compute the delta. */
   readonly recordedCostMicros: number | null;
+  /** Per-lookup deadline. Not the budget for the whole bounded poll. */
   readonly timeoutMs: number;
+  /**
+   * Hard ceiling on how many lookups this request may issue. Always ≥ 1, and
+   * always finite: the caller decides how long the fabric is willing to wait for
+   * a provider's bookkeeping, and the adapter may not decide to wait longer.
+   */
+  readonly maxAttempts: number;
+  /** First backoff step; the adapter doubles it up to its own ceiling. */
+  readonly retryDelayMs: number;
+  /**
+   * How the adapter waits between polls. Injected so a test can prove the
+   * *sequence* of lookups without spending the wall-clock time they imply.
+   */
+  readonly wait: (milliseconds: number) => Promise<void>;
   readonly signal: AbortSignal;
 }
 
@@ -564,6 +609,17 @@ export interface GovernedModelInvocationOptions {
     boundary: 'before_provider_dispatch' | 'after_provider_recorded',
     context: { readonly bindingId: string; readonly providerCallKey: string },
   ) => void;
+  /**
+   * How billing lookups wait between polls. Injected only so tests can prove the
+   * poll sequence without sleeping; production leaves it unset.
+   */
+  readonly reconciliationWait?: (milliseconds: number) => Promise<void>;
+}
+
+function defaultWait(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, milliseconds);
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -906,6 +962,7 @@ async function attachReconciliation(
   adapter: AgenticProviderAdapter,
   options: GovernedModelInvocationOptions,
   clock: TemporalClock,
+  maxAttempts?: number,
 ): Promise<AgenticProviderReconciliation> {
   if (!adapter.reconcile || record.providerRequestId === null) {
     const reconciliation: AgenticProviderReconciliation = {
@@ -928,6 +985,9 @@ async function attachReconciliation(
       providerRequestId: record.providerRequestId,
       recordedCostMicros: record.monetaryCostMicros,
       timeoutMs: Math.min(binding.timeoutMs, 30_000),
+      maxAttempts: maxAttempts ?? AGENTIC_RECONCILIATION_INLINE_MAX_ATTEMPTS,
+      retryDelayMs: AGENTIC_RECONCILIATION_RETRY_BASE_MS,
+      wait: options.reconciliationWait ?? defaultWait,
       signal: controller.signal,
     });
   } catch (error) {
@@ -942,6 +1002,183 @@ async function attachReconciliation(
   }
   options.usageStore.recordReconciliation(record.providerCallKey, reconciliation);
   return reconciliation;
+}
+
+// ---------------------------------------------------------------------------
+// Standalone billing reconciliation
+// ---------------------------------------------------------------------------
+
+/** What became of one charge's attempt to be independently confirmed. */
+export interface AgenticBillingReconciliationOutcome {
+  readonly providerCallKey: string;
+  readonly missionId: string;
+  readonly nodeId: string;
+  readonly bindingId: string;
+  readonly providerName: string;
+  readonly modelId: string;
+  /** The provider's own record id — the key the billing lookup is made by. */
+  readonly providerRequestId: string | null;
+  readonly recordedCostMicros: number | null;
+  readonly reconciliation: AgenticProviderReconciliation;
+  /**
+   * True when this charge already carried a settled verdict and was therefore
+   * not looked up again. Restarting the pass re-reads only what is still open.
+   */
+  readonly alreadySettled: boolean;
+}
+
+export interface AgenticBillingReconciliationSummary {
+  /** Billed charges examined. Unbilled calls are not charges and are excluded. */
+  readonly chargesConsidered: number;
+  readonly chargesConfirmed: number;
+  readonly chargesUnconfirmed: number;
+  /** Total provider lookups issued by this pass. The bounded-polling evidence. */
+  readonly lookupAttempts: number;
+  /**
+   * Always `0`, and structurally so rather than by assertion: this pass reaches
+   * `adapter.reconcile` and nothing else. There is no code path from here to an
+   * inference request, which is why re-running it cannot cost money.
+   */
+  readonly inferenceCallsIssued: 0;
+  readonly verdict: AgenticReconciliationVerdict | 'mixed';
+  readonly outcomes: readonly AgenticBillingReconciliationOutcome[];
+}
+
+export interface ReconcileRecordedChargesOptions {
+  readonly registry: AgenticProviderBindingRegistry;
+  readonly adapters: ReadonlyMap<string, AgenticProviderAdapter>;
+  readonly usageStore: AgenticProviderUsageStore;
+  readonly clock?: TemporalClock;
+  /** Bounded polling ceiling per charge. Defaults to the standalone budget. */
+  readonly maxAttempts?: number;
+  readonly wait?: (milliseconds: number) => Promise<void>;
+}
+
+/**
+ * Re-reads already-recorded charges from the providers that issued them.
+ *
+ * This exists because the inline attempt runs milliseconds after the provider
+ * answers, and a provider's billing record is written *after* the completion
+ * returns. The first live billed run lost both its verdicts to exactly that
+ * race: two real charges, two generation ids, two `HTTP 404`s three milliseconds
+ * later, and no way to ever ask again — a mission replay is refused at
+ * `AGENTIC_PROVIDER_ALREADY_INVOKED` long before reconciliation is reachable.
+ *
+ * So confirmation had to become something that can happen *later*, driven from
+ * durable state alone. The generation id was already durable; what was missing
+ * was a reader for it.
+ *
+ * Three properties make re-running this safe at any time:
+ *
+ *   - **It cannot spend money.** The only adapter method in scope is
+ *     `reconcile`. No branch reaches `invoke`, so no restart, retry, or repeated
+ *     invocation of this pass can produce a second charge.
+ *   - **It is monotone.** A charge whose verdict is already settled — `matched`
+ *     *or* `mismatched` — is not looked up again. A mismatch is a real financial
+ *     disagreement, and polling until it agrees would erase the one signal worth
+ *     escalating.
+ *   - **It fails closed.** A charge that cannot be confirmed stays
+ *     `unavailable`, and the summary verdict says so. Nothing here upgrades an
+ *     unconfirmed charge on the strength of what CHANTER itself recorded.
+ */
+export async function reconcileRecordedCharges(
+  records: readonly AgenticProviderUsageRecord[],
+  options: ReconcileRecordedChargesOptions,
+): Promise<AgenticBillingReconciliationSummary> {
+  const clock = options.clock ?? new SystemTemporalClock();
+  const wait = options.wait ?? defaultWait;
+  const maxAttempts = Math.max(1, options.maxAttempts ?? AGENTIC_RECONCILIATION_STANDALONE_MAX_ATTEMPTS);
+
+  // A charge is a row that cost money. An unbilled local call has nothing to
+  // reconcile, and counting it would dilute the confirmed-charge ratio with
+  // rows that were never at stake.
+  const charges = records.filter((record) => record.monetaryCostMicros !== null);
+  const outcomes: AgenticBillingReconciliationOutcome[] = [];
+  let lookupAttempts = 0;
+
+  for (const record of charges) {
+    const settled = record.reconciliation.verdict === 'matched'
+      || record.reconciliation.verdict === 'mismatched';
+    if (settled) {
+      outcomes.push({
+        providerCallKey: record.providerCallKey,
+        missionId: record.missionId,
+        nodeId: record.nodeId,
+        bindingId: record.bindingId,
+        providerName: record.providerName,
+        modelId: record.modelId,
+        providerRequestId: record.providerRequestId,
+        recordedCostMicros: record.monetaryCostMicros,
+        reconciliation: record.reconciliation,
+        alreadySettled: true,
+      });
+      continue;
+    }
+
+    const binding = options.registry.resolve(record.bindingId);
+    const adapter = binding ? options.adapters.get(binding.adapterId) : undefined;
+    let reconciliation: AgenticProviderReconciliation;
+
+    if (!binding || !adapter) {
+      // The binding or its transport is gone. That is a genuine inability to
+      // obtain evidence, not a reason to assume the charge was fine.
+      reconciliation = {
+        ...AGENTIC_RECONCILIATION_NOT_ATTEMPTED,
+        verdict: 'unavailable',
+        detail: binding
+          ? `No transport is registered for adapter "${binding.adapterId}", so the charge cannot be re-read.`
+          : `Binding "${record.bindingId}" is no longer registered, so the charge cannot be re-read.`,
+        checkedAt: clock.nowInstant().toISOString(),
+      };
+      options.usageStore.recordReconciliation(record.providerCallKey, reconciliation);
+    } else {
+      reconciliation = await attachReconciliation(
+        record,
+        binding,
+        adapter,
+        {
+          registry: options.registry,
+          adapters: options.adapters,
+          usageStore: options.usageStore,
+          ...(options.clock ? { clock: options.clock } : {}),
+          reconciliationWait: wait,
+        },
+        clock,
+        maxAttempts,
+      );
+    }
+
+    lookupAttempts += reconciliation.attempts;
+    outcomes.push({
+      providerCallKey: record.providerCallKey,
+      missionId: record.missionId,
+      nodeId: record.nodeId,
+      bindingId: record.bindingId,
+      providerName: record.providerName,
+      modelId: record.modelId,
+      providerRequestId: record.providerRequestId,
+      recordedCostMicros: record.monetaryCostMicros,
+      reconciliation,
+      alreadySettled: false,
+    });
+  }
+
+  const verdicts = new Set(outcomes.map((outcome) => outcome.reconciliation.verdict));
+  return {
+    chargesConsidered: outcomes.length,
+    chargesConfirmed: outcomes.filter((outcome) => outcome.reconciliation.verdict === 'matched').length,
+    chargesUnconfirmed: outcomes.filter((outcome) => outcome.reconciliation.verdict !== 'matched').length,
+    lookupAttempts,
+    inferenceCallsIssued: 0,
+    // `mixed` is reported honestly when charges disagree. Collapsing it to the
+    // majority verdict would hide the only charge worth investigating.
+    verdict: outcomes.length === 0
+      ? 'not_attempted'
+      : verdicts.size === 1
+        ? ([...verdicts][0] as AgenticReconciliationVerdict)
+        : 'mixed',
+    outcomes,
+  };
 }
 
 async function invokeOneBinding(
