@@ -100,7 +100,24 @@ export type AgenticVerifiabilityClass =
   | 'evidence_verifiable'
   | 'human_judgment_required';
 
-export type AgenticSideEffectClass = 'none' | 'local_artifact' | 'external';
+/**
+ * What a capability changes outside its own durable record.
+ *
+ * `simulated_external` is a real classification, not a softer name for
+ * `external`. It marks a write that goes through a connector standing in for an
+ * external system while that connector's entire state lives in local storage
+ * this fabric owns. The distinction matters in the direction that protects the
+ * outside world: `external` means a real third-party system changed, and the
+ * plan authority refuses to register any capability declaring it. Classifying a
+ * simulated connector write as `local_artifact` would have been the dishonest
+ * alternative — it is not an artifact — and classifying it as `external` would
+ * have made the honest thing impossible to express.
+ */
+export type AgenticSideEffectClass =
+  | 'none'
+  | 'local_artifact'
+  | 'simulated_external'
+  | 'external';
 
 /**
  * Ordered by increasing cost and decreasing determinism. The plan authority's
