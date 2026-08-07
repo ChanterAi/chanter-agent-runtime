@@ -37,7 +37,13 @@ import type { JsonValue } from '../src/types.js';
 
 /** Never a real credential. Long enough to exercise the redaction boundary. */
 const FAKE_KEY = 'sk-or-v1-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd';
-const UPSTREAM = ['deepseek'] as const;
+/**
+ * The pinned upstream slug, matching the reviewed production allowlist.
+ *
+ * Named exactly as the endpoint's `tag`, not its display `provider_name` — the
+ * distinction that broke the first billed run, so the fixture states it.
+ */
+const UPSTREAM = ['baidu/fp8'] as const;
 
 const SCHEMA: AgenticOutputSchema = {
   kind: 'object',
@@ -229,7 +235,7 @@ describe('the request is pinned, priced, and reasoning-free', () => {
     const { adapter: openRouter, captured } = adapter(() => ({ body: completionBody() }));
     await openRouter.invoke(dispatch());
     const body = captured.bodies[0] as Record<string, Record<string, unknown>>;
-    assert.deepEqual(body.provider.only, ['deepseek']);
+    assert.deepEqual(body.provider.only, ['baidu/fp8']);
     assert.equal(body.provider.allow_fallbacks, false, 'a re-homed request is a re-priced request');
     assert.equal(body.provider.require_parameters, true, 'an endpoint ignoring the schema must not serve this');
   });
@@ -239,6 +245,35 @@ describe('the request is pinned, priced, and reasoning-free', () => {
     await openRouter.invoke(dispatch());
     const body = captured.bodies[0] as Record<string, Record<string, unknown>>;
     assert.equal(body.usage.include, true, 'without this there is no measured cost, only an estimate');
+  });
+
+  it('sends exactly the reviewed parameter set, and no more', async () => {
+    // `require_parameters: true` filters routing to endpoints supporting every
+    // parameter present. With `allow_fallbacks: false` and one pinned upstream,
+    // a single unsupported parameter leaves zero eligible endpoints and the
+    // request is refused before inference — indistinguishable, from the outside,
+    // from a total provider outage.
+    //
+    // This set is verified against the pinned endpoint's declared capabilities
+    // (baidu/fp8, observed 2026-08-07). Adding to it requires re-reading live
+    // endpoint truth, which is what this assertion exists to force.
+    const { adapter: openRouter, captured } = adapter(() => ({ body: completionBody() }));
+    await openRouter.invoke(dispatch());
+    const body = captured.bodies[0] as Record<string, unknown>;
+    assert.deepEqual(
+      Object.keys(body).sort(),
+      ['max_tokens', 'messages', 'model', 'provider', 'reasoning', 'response_format', 'temperature', 'usage'],
+    );
+  });
+
+  it('does not send seed, which the pinned endpoint does not support', async () => {
+    // Nothing in this fabric depends on sampling reproducibility: temperature is
+    // zero, the document is schema-validated on every call, and the artifact
+    // hash derives from verified claims rather than raw model text. Sending a
+    // seed the endpoint cannot honour would cost the whole route.
+    const { adapter: openRouter, captured } = adapter(() => ({ body: completionBody() }));
+    await openRouter.invoke(dispatch());
+    assert.equal((captured.bodies[0] as Record<string, unknown>).seed, undefined);
   });
 
   it('never requests hidden reasoning', async () => {
@@ -523,6 +558,63 @@ describe('end to end through the governed port', () => {
     assert.equal(second.failure?.code, 'AGENTIC_PROVIDER_ALREADY_INVOKED');
     assert.equal(second.reconciliationRequired, true);
     assert.equal(completions, 1, 'a replay must never issue a second billed call');
+  });
+
+  it('records and reconciles a charge whose document was malformed', async () => {
+    // The failure mode that broke the first live acceptance run. Provider
+    // invocation and document acceptance are two separate facts: this call was
+    // paid for and produced an unusable answer, so the node must fail *and* the
+    // money must be both recorded and independently verified.
+    let generationLookups = 0;
+    const { options, usageStore } = harness((url) => {
+      if (url.includes('/generation')) {
+        generationLookups += 1;
+        return { body: generationBody() };
+      }
+      // A response truncated mid-string — exactly what a length-capped
+      // completion produces, and what the live run actually received.
+      return { body: completionBody({ choices: [{ message: { content: '{"claims":[{"claimId":"c1","stat' }, finish_reason: 'length' }] }) };
+    });
+
+    const outcome = await invokeGovernedModel(request, options);
+    assert.equal(outcome.ok, false, 'a malformed document must still fail the node');
+    assert.equal(outcome.failure?.code, 'AGENTIC_PROVIDER_OUTPUT_NOT_JSON');
+    assert.equal(outcome.structuredOutput, null);
+
+    const usage = outcome.usage[0];
+    assert.ok(usage, 'a paid call must leave a durable usage record even when it failed');
+    // Money and usage survive the document rejection.
+    assert.equal(usage.monetaryCostMicros, 252);
+    assert.equal(usage.monetaryCostSource, 'provider_reported');
+    assert.equal(usage.inputTokens, 1364);
+    assert.equal(usage.outputTokens, 740);
+    assert.equal(usage.finishReason, 'length', 'the truncation cause is preserved');
+    assert.equal(usage.responseHash, null, 'no document was accepted, so none is hashed');
+    assert.ok(usage.rawResponseHash, 'what the provider actually returned is still attested');
+
+    // The charge is verified against the provider's own record.
+    assert.equal(generationLookups, 1, 'a billed call must be reconciled even after a malformed document');
+    assert.equal(usage.reconciliation.verdict, 'matched');
+    assert.equal(usage.reconciliation.externalAmountMicros, 252);
+    assert.equal(usageStore.read(usage.providerCallKey)?.reconciliation.verdict, 'matched');
+  });
+
+  it('does not seek billing evidence for a call that was never charged', async () => {
+    // A transport failure incurs nothing, so there is nothing to reconcile and
+    // no generation id to look one up by.
+    let generationLookups = 0;
+    const { options } = harness((url) => {
+      if (url.includes('/generation')) {
+        generationLookups += 1;
+        return { body: generationBody() };
+      }
+      return { status: 402, body: { error: { message: 'insufficient credit' } } };
+    });
+    const outcome = await invokeGovernedModel(request, options);
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.usage[0]?.monetaryCostMicros, null);
+    assert.equal(generationLookups, 0);
+    assert.equal(outcome.usage[0]?.reconciliation.verdict, 'not_attempted');
   });
 
   it('persists no credential, prompt, or reasoning alongside the charge', async () => {

@@ -826,24 +826,31 @@ export async function invokeGovernedModel(
       deadlineMs,
     );
 
-    if (attempt.ok) {
-      // The charge is already durable. Independent billing evidence is sought
-      // now, and whatever comes back — including nothing — is attached to the
-      // row rather than allowed to affect the execution outcome.
-      let settled = attempt.usage;
-      if (settled && attempt.reconcilable === true) {
-        const binding = options.registry.resolve(bindingId);
-        const adapter = binding ? options.adapters.get(binding.adapterId) : undefined;
-        if (binding && adapter) {
-          const reconciliation = await attachReconciliation(settled, binding, adapter, options, clock);
-          settled = { ...settled, reconciliation };
-        }
+    // The charge is already durable. Independent billing evidence is sought now,
+    // and whatever comes back — including nothing — is attached to the row rather
+    // than allowed to affect the execution outcome.
+    //
+    // Crucially this runs for a **charged** call, not merely a successful one.
+    // Provider invocation and document acceptance are two different facts: a
+    // model that returns malformed JSON was still paid, and money that is
+    // recorded but never verified is exactly the accounting gap this seam exists
+    // to close. Gating reconciliation on `ok` would leave every failed-but-billed
+    // call permanently unreconciled while its record claimed reconciliation was
+    // "not attempted", as though none had ever been applicable.
+    let settled = attempt.usage;
+    if (settled && attempt.reconcilable === true) {
+      const binding = options.registry.resolve(bindingId);
+      const adapter = binding ? options.adapters.get(binding.adapterId) : undefined;
+      if (binding && adapter) {
+        const reconciliation = await attachReconciliation(settled, binding, adapter, options, clock);
+        settled = { ...settled, reconciliation };
       }
-      if (settled) usage.push(settled);
+    }
+    if (settled) usage.push(settled);
+
+    if (attempt.ok) {
       return { ok: true, structuredOutput: attempt.structuredOutput, usage, failure: null, reconciliationRequired: false };
     }
-
-    if (attempt.usage) usage.push(attempt.usage);
 
     const attemptFailure = attempt.failure;
     /* c8 ignore next -- unreachable: a non-ok attempt always carries a failure. */
@@ -1211,7 +1218,9 @@ async function invokeOneBinding(
       structuredOutput: fields.structuredOutput,
       usage: record,
       failure: fields.typedError,
-      reconcilable: fields.typedError === null && record.monetaryCostMicros !== null,
+      // A charge exists, so evidence for it can and must be sought — regardless
+      // of whether the document that charge bought was acceptable.
+      reconcilable: record.monetaryCostMicros !== null,
     };
   };
 

@@ -31,6 +31,26 @@
  * one of those breaks a property this fabric asserts. A request that cannot be
  * served under the declared terms must fail, not be re-homed.
  *
+ * ## The parameter set is coupled to the pinned endpoint
+ *
+ * `require_parameters: true` filters routing to endpoints supporting **every**
+ * parameter the request carries. Combined with `allow_fallbacks: false` and a
+ * single pinned upstream, sending one parameter the pinned endpoint does not
+ * support leaves *zero* eligible endpoints and the request is refused before any
+ * inference — which reads as a total provider outage rather than as the
+ * configuration error it is.
+ *
+ * So the body below sends the smallest parameter set the contract needs, and
+ * every one of them is verified against the pinned endpoint's declared
+ * capabilities. `seed` is deliberately **not** sent: most eligible endpoints for
+ * this model do not support it, and nothing in this fabric depends on sampling
+ * reproducibility — `temperature: 0` remains, the document is validated against
+ * the closed schema on every call, and the artifact hash derives from verified
+ * claims rather than from raw model text.
+ *
+ * Adding a parameter here is therefore a change that must be re-checked against
+ * live endpoint truth. A test pins the exact set to force that.
+ *
  * ## The credential
  *
  * Supplied by the caller from secure configuration, held only in this closure,
@@ -69,7 +89,6 @@ export interface OpenRouterAdapterOptions {
   /** Optional attribution headers OpenRouter surfaces on its dashboard. */
   readonly referer?: string;
   readonly title?: string;
-  readonly seed?: number;
   readonly fetchImpl?: typeof fetch;
 }
 
@@ -213,7 +232,6 @@ export function createOpenRouterModelAdapter(
             // Hidden reasoning is never requested and never stored.
             reasoning: { exclude: true },
             temperature: 0,
-            seed: options.seed ?? 7,
             max_tokens: dispatch.maxOutputTokens,
             ...(dispatch.binding.structuredOutputMode === 'json_schema'
               ? {
