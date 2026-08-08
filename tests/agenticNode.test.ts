@@ -15,6 +15,7 @@ import {
   executeAgenticNode,
   type AgenticNodeCapabilityBinding,
   type AgenticNodeRequest,
+  type AgenticNodeRecordStore,
   type AgenticNodeResult,
   type AgenticNodeToolInvoker,
   type AgenticNodeWorker,
@@ -105,7 +106,7 @@ function options(
   workers: readonly AgenticNodeWorker[],
   extra: {
     tools?: AgenticNodeToolInvoker;
-    recordStore?: ReturnType<typeof createInMemoryAgenticNodeRecordStore>;
+    recordStore?: AgenticNodeRecordStore;
     failureInjector?: (boundary: string, request: AgenticNodeRequest) => void;
     clock?: FakeTemporalClock;
   } = {},
@@ -323,6 +324,110 @@ describe('executeAgenticNode', () => {
     assert.equal(second.status, 'duplicate');
     assert.equal(second.idempotencyOutcome, 'duplicate');
     assert.equal(second.outputHash, first.outputHash);
+  });
+
+  it('refuses a completed replay whose idempotency key is bound to a different execution hash', async () => {
+    const counter = { calls: 0 };
+    const toolSideEffects = { calls: 0 };
+    const recordStore = createInMemoryAgenticNodeRecordStore();
+    const registered = [worker(async (context) => {
+      counter.calls += 1;
+      await context.tools.invoke('repo.file.read', { path: 'README.md' });
+      return {
+        ok: true,
+        structuredOutput: VALID_OUTPUT,
+        evidence: [{
+          kind: 'context_reference',
+          label: 'repository head metadata',
+          sourceReference: 'ctx-1',
+          content: { head: 'abc123' },
+        }],
+      };
+    })];
+    const executionOptions = options(registered, {
+      recordStore,
+      tools: {
+        invoke: async () => {
+          toolSideEffects.calls += 1;
+          return { ok: true };
+        },
+      },
+    });
+
+    const first = await executeAgenticNode(request(), executionOptions);
+    const recorded = recordStore.read('m1:p1:N2');
+    assert.ok(recorded);
+
+    const mismatch = await executeAgenticNode(
+      request({ input: { objective: 'analyze a different repository scope' } }),
+      executionOptions,
+    );
+
+    assert.equal(first.status, 'succeeded');
+    assert.equal(mismatch.status, 'validation_failed');
+    assert.equal(mismatch.typedError?.code, 'AGENTIC_NODE_IDEMPOTENCY_BINDING_MISMATCH');
+    assert.equal(mismatch.structuredOutput, null, 'A mismatched replay must not return the old output.');
+    assert.equal(mismatch.outputHash, null, 'A mismatched replay must not return the old output hash.');
+    assert.deepEqual(mismatch.evidence, [], 'A mismatched replay must not return the old evidence.');
+    assert.equal(counter.calls, 1, 'A mismatched replay must not re-invoke the worker.');
+    assert.equal(toolSideEffects.calls, 1, 'A mismatched replay must not repeat a tool side effect.');
+    assert.deepEqual(recordStore.read('m1:p1:N2'), recorded, 'The original durable record must stay unchanged.');
+  });
+
+  it('binds an in-flight claim to its original execution hash', async () => {
+    const counter = { calls: 0 };
+    const recordStore = createInMemoryAgenticNodeRecordStore();
+    const original = request();
+    assert.equal(
+      recordStore.claim(original.idempotencyKey, createAgenticExecutionHash(original)),
+      'claimed',
+    );
+
+    const sameRequest = await executeAgenticNode(
+      original,
+      options([compliantWorker(counter)], { recordStore }),
+    );
+    const changedRequest = await executeAgenticNode(
+      request({ budget: { ...original.budget, maxToolCalls: original.budget.maxToolCalls + 1 } }),
+      options([compliantWorker(counter)], { recordStore }),
+    );
+
+    assert.equal(sameRequest.status, 'unavailable');
+    assert.equal(sameRequest.typedError?.code, 'AGENTIC_NODE_EXECUTION_IN_FLIGHT');
+    assert.equal(changedRequest.status, 'validation_failed');
+    assert.equal(changedRequest.typedError?.code, 'AGENTIC_NODE_IDEMPOTENCY_BINDING_MISMATCH');
+    assert.equal(counter.calls, 0, 'Neither in-flight replay may invoke the worker.');
+    assert.equal(recordStore.read(original.idempotencyKey), null, 'A mismatch must not fabricate a worker record.');
+  });
+
+  it('rechecks the execution hash when a completed record wins the claim race', async () => {
+    const counter = { calls: 0 };
+    const durableStore = createInMemoryAgenticNodeRecordStore();
+    const registered = [compliantWorker(counter)];
+    await executeAgenticNode(request(), options(registered, { recordStore: durableStore }));
+    const recorded = durableStore.read('m1:p1:N2');
+    assert.ok(recorded);
+
+    let reads = 0;
+    const raceStore: AgenticNodeRecordStore = {
+      claim: () => 'already_recorded',
+      recordWorkerOutcome: (record) => durableStore.recordWorkerOutcome(record),
+      read: (idempotencyKey) => {
+        reads += 1;
+        return reads === 1 ? null : durableStore.read(idempotencyKey);
+      },
+      releaseClaim: (idempotencyKey) => durableStore.releaseClaim(idempotencyKey),
+    };
+    const mismatch = await executeAgenticNode(
+      request({ input: { objective: 'changed during claim race' } }),
+      options(registered, { recordStore: raceStore }),
+    );
+
+    assert.equal(mismatch.status, 'validation_failed');
+    assert.equal(mismatch.typedError?.code, 'AGENTIC_NODE_IDEMPOTENCY_BINDING_MISMATCH');
+    assert.equal(mismatch.structuredOutput, null);
+    assert.equal(counter.calls, 1, 'The completed-record race must not re-invoke the worker.');
+    assert.deepEqual(durableStore.read('m1:p1:N2'), recorded, 'The winning durable record must stay unchanged.');
   });
 
   it('leaves no durable worker record when interrupted before it is written', async () => {

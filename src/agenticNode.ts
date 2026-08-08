@@ -153,6 +153,7 @@ export type AgenticNodeErrorCode =
   | 'AGENTIC_NODE_WORKER_FAILED'
   | 'AGENTIC_NODE_WORKER_THREW'
   | 'AGENTIC_NODE_RECORD_STORE_REQUIRED'
+  | 'AGENTIC_NODE_IDEMPOTENCY_BINDING_MISMATCH'
   | 'AGENTIC_NODE_EXECUTION_IN_FLIGHT';
 
 export interface AgenticNodeError {
@@ -396,7 +397,11 @@ export interface AgenticNodeWorkerRecord {
   readonly recordedAt: string;
 }
 
-export type AgenticNodeClaimOutcome = 'claimed' | 'already_recorded' | 'in_flight';
+export type AgenticNodeClaimOutcome =
+  | 'claimed'
+  | 'already_recorded'
+  | 'in_flight'
+  | 'binding_mismatch';
 
 /**
  * Durable memory of worker invocations.
@@ -406,6 +411,7 @@ export type AgenticNodeClaimOutcome = 'claimed' | 'already_recorded' | 'in_fligh
  * a reconcile can prove a worker already ran instead of re-running it.
  */
 export interface AgenticNodeRecordStore {
+  /** Refuses an existing completed or in-flight authority whose execution hash differs. */
   claim(idempotencyKey: string, executionHash: string): AgenticNodeClaimOutcome;
   recordWorkerOutcome(record: AgenticNodeWorkerRecord): void;
   read(idempotencyKey: string): AgenticNodeWorkerRecord | null;
@@ -419,8 +425,14 @@ export function createInMemoryAgenticNodeRecordStore(): AgenticNodeRecordStore {
   const records = new Map<string, AgenticNodeWorkerRecord>();
   return {
     claim(idempotencyKey, executionHash) {
-      if (records.has(idempotencyKey)) return 'already_recorded';
-      if (claims.has(idempotencyKey)) return 'in_flight';
+      const recorded = records.get(idempotencyKey);
+      if (recorded) {
+        return recorded.executionHash === executionHash ? 'already_recorded' : 'binding_mismatch';
+      }
+      const claimedExecutionHash = claims.get(idempotencyKey);
+      if (claimedExecutionHash !== undefined) {
+        return claimedExecutionHash === executionHash ? 'in_flight' : 'binding_mismatch';
+      }
       claims.set(idempotencyKey, executionHash);
       return 'claimed';
     },
@@ -867,6 +879,18 @@ export async function executeAgenticNode(
   const shapeErrors = validateRequest(request);
   if (shapeErrors.length > 0) return finish('validation_failed', { errors: shapeErrors });
 
+  const executionHash = createAgenticExecutionHash(request);
+  const existing = options.recordStore.read(request.idempotencyKey);
+  const refuseIdempotencyBindingMismatch = (): AgenticNodeResult => finish('validation_failed', {
+    errors: [{
+      code: 'AGENTIC_NODE_IDEMPOTENCY_BINDING_MISMATCH',
+      message: 'The idempotency key is already bound to a different agentic node execution request.',
+    }],
+  });
+  if (existing && existing.executionHash !== executionHash) {
+    return refuseIdempotencyBindingMismatch();
+  }
+
   // -- 2. Risk class -------------------------------------------------------
   if (!EXECUTABLE_RISK_CLASSES.has(request.capability.riskClass)) {
     return finish('denied', {
@@ -899,8 +923,6 @@ export async function executeAgenticNode(
   }
 
   // -- 4. Durable replay ---------------------------------------------------
-  const executionHash = createAgenticExecutionHash(request);
-  const existing = options.recordStore.read(request.idempotencyKey);
   if (existing) {
     // The worker already ran under this identity. Returning the recorded result
     // — rather than re-running — is what makes reconcile and replay free of
@@ -928,6 +950,9 @@ export async function executeAgenticNode(
         errors: [{ code: 'AGENTIC_NODE_RECORD_STORE_REQUIRED', message: 'Durable record vanished after being claimed.' }],
       });
     }
+    if (recorded.executionHash !== executionHash) {
+      return refuseIdempotencyBindingMismatch();
+    }
     return finish(recorded.status === 'succeeded' ? 'duplicate' : recorded.status, {
       structuredOutput: recorded.structuredOutput,
       outputHash: recorded.outputHash,
@@ -938,6 +963,9 @@ export async function executeAgenticNode(
       idempotencyOutcome: 'duplicate',
       errors: recorded.typedError ? [recorded.typedError] : [],
     });
+  }
+  if (claim === 'binding_mismatch') {
+    return refuseIdempotencyBindingMismatch();
   }
   if (claim === 'in_flight') {
     return finish('unavailable', {
