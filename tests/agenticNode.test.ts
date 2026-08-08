@@ -265,14 +265,31 @@ describe('executeAgenticNode', () => {
   });
 
   it('refuses a risk class this Runtime may not execute', async () => {
+    // `irreversible` is the bound that matters since P0-C. An effect that
+    // cannot be removed is not made acceptable by approving it, and no
+    // downstream check could recover from admitting one here.
     const counter = { calls: 0 };
     const result = await executeAgenticNode(
-      request({ capability: { ...CAPABILITY, riskClass: 'external_write' } }),
+      request({ capability: { ...CAPABILITY, riskClass: 'irreversible' } }),
       options([compliantWorker(counter)]),
     );
     assert.equal(result.status, 'denied');
     assert.equal(result.typedError?.code, 'AGENTIC_NODE_RISK_CLASS_UNSUPPORTED');
     assert.equal(counter.calls, 0, 'A refused risk class must never reach a worker.');
+  });
+
+  it('executes an external write, which it refused before a compensable target existed', async () => {
+    // The converse of the test above, and the reason it changed. `external_write`
+    // is admitted here and constrained where a specific binding can be checked:
+    // an Operator mission carrying it must bind a connector that declares
+    // `real_sandbox` and exposes a compensation method.
+    const counter = { calls: 0 };
+    const result = await executeAgenticNode(
+      request({ capability: { ...CAPABILITY, riskClass: 'external_write' } }),
+      options([compliantWorker(counter)]),
+    );
+    assert.equal(result.status, 'succeeded');
+    assert.equal(counter.calls, 1);
   });
 
   it('refuses a worker registered under a different worker kind', async () => {

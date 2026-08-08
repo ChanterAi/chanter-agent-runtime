@@ -614,13 +614,23 @@ export interface ExecuteAgenticNodeOptions {
 /**
  * Risk classes this Runtime is permitted to execute at all.
  *
- * External and irreversible actions are refused structurally rather than
- * guarded by policy, because there is nothing in this fabric that could make one
- * safe and a permissive default here would be silently load-bearing.
+ * `external_write` was refused here until P0-C, on the stated grounds that
+ * "there is nothing in this fabric that could make one safe". That was true when
+ * it was written and is no longer: a compensable target now exists, and the
+ * admission conditions live where they can be checked against a specific
+ * binding rather than asserted globally — an Operator mission carrying this risk
+ * class must bind a connector declaring `real_sandbox`, exposing a compensation
+ * method, and reachable only through a capability whose side-effect class agrees
+ * with its risk class.
+ *
+ * `irreversible` stays refused, and that is now the load-bearing line. An effect
+ * that cannot be removed is not made acceptable by approving it, and no
+ * downstream check could recover from admitting one here.
  */
 const EXECUTABLE_RISK_CLASSES: ReadonlySet<AgenticRiskClass> = new Set<AgenticRiskClass>([
   'read_only',
   'local_write',
+  'external_write',
 ]);
 
 interface Accounting {
