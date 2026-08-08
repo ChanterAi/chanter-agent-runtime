@@ -177,6 +177,8 @@ export type {
   RuntimeMissionStatus,
   RuntimeMissionError,
   RuntimeMissionApprovalDecision,
+  RuntimeMissionApprovalAuthorityRef,
+  RuntimeMissionApprovalAuthorityInput,
   RuntimeMissionIdempotencyOutcome,
   RuntimeMissionIdempotencyResult,
   RuntimeMissionResult,
@@ -187,6 +189,14 @@ export type {
   RuntimeMissionReplayBinding,
   RuntimeMissionIdempotencyRecord,
   RuntimeMissionIdempotencyStore,
+  RuntimeMissionClaimTicket,
+  RuntimeMissionClaimOutcome,
+  RuntimeMissionDurableClaimView,
+  RuntimeMissionDurableCompletedView,
+  RuntimeMissionDurableStateView,
+  RuntimeMissionClaimExpectation,
+  RuntimeMissionClaimCasOutcome,
+  RuntimeMissionResultCommitOutcome,
   ExecuteMissionOptions,
 } from './missions.js';
 export {
@@ -195,6 +205,167 @@ export {
   createInMemoryIdempotencyStore,
   executeMission,
 } from './missions.js';
+
+// ── Durable cross-process mission claim & replay (P0) ──
+export type {
+  DurableIdempotencyStoreOptions,
+  RuntimeDurableStateErrorCode,
+} from './durableIdempotencyStore.js';
+export {
+  createDurableIdempotencyStore,
+  RuntimeDurableStateError,
+  RUNTIME_DURABLE_STORE_SCHEMA_VERSION,
+  RUNTIME_DURABLE_DEFAULT_MAX_RECORD_BYTES,
+} from './durableIdempotencyStore.js';
+
+// ── Durable Agent Run Ledger for mission execution (P0) ──
+export type {
+  RuntimeMissionRunEventType,
+  RuntimeMissionRunState,
+  RuntimeMissionRunScope,
+  RuntimeMissionRunClaimRef,
+  RuntimeMissionRunApprovalAuthorityRef,
+  RuntimeMissionRunDetail,
+  RuntimeMissionRunResultRef,
+  RuntimeMissionRunEvent,
+  RuntimeMissionRunReconciliationRef,
+  RuntimeMissionRun,
+  RuntimeMissionRunTransition,
+  RuntimeMissionRunBegin,
+  RuntimeMissionRunHandle,
+  RuntimeMissionRunLedger,
+} from './missionRunLedger.js';
+export {
+  createMissionRunIdempotencyKeyHash,
+  runStateForMissionRunEvent,
+  isTerminalMissionRunEvent,
+  checkMissionRunTransition,
+} from './missionRunLedger.js';
+export type {
+  DurableMissionRunLedgerOptions,
+  RuntimeMissionRunLedgerErrorCode,
+} from './durableMissionRunLedger.js';
+
+// ── Persisted approval checkpoint authority (P0-0) ──
+export type {
+  ApprovalAuthorityErrorCode,
+  ApprovalAuthorityValidationIssue,
+  ApprovalAuthorityJsonValue,
+  RuntimeApprovalEvidenceReference,
+  RuntimeApprovalCheckpointManifest,
+  RuntimeApprovalCheckpointManifestDraft,
+  RuntimeApprovalObservationStatus,
+  RuntimeApprovalObservation,
+  RuntimeApprovalObservationDraft,
+  RuntimeApprovalAuthorityEvidenceEvent,
+  RuntimeApprovalAuthorityRefusalCode,
+  RuntimeApprovalAuthorityEvidenceCode,
+  RuntimeApprovalAuthorityEvidence,
+  RuntimeApprovalAuthorityEvidenceDraft,
+  RuntimeApprovalRepositoryInspection,
+  RuntimeApprovalImmutablePublishResult,
+  RuntimeApprovalCheckpointStore,
+} from './approvalCheckpointAuthority.js';
+export {
+  APPROVAL_CHECKPOINT_MANIFEST_SCHEMA_VERSION,
+  APPROVAL_OBSERVATION_SCHEMA_VERSION,
+  APPROVAL_AUTHORITY_EVIDENCE_SCHEMA_VERSION,
+  APPROVAL_AUTHORITY_STORE_CAPABILITY,
+  APPROVAL_CLEAN_STATE_POLICY,
+  APPROVAL_CHECKPOINT_MANIFEST_HASH_DOMAIN,
+  APPROVAL_OBSERVATION_HASH_DOMAIN,
+  APPROVAL_AUTHORITY_BINDING_HASH_DOMAIN,
+  APPROVAL_AUTHORITY_EVIDENCE_HASH_DOMAIN,
+  APPROVAL_REPOSITORY_ID_HASH_DOMAIN,
+  APPROVAL_AUTHORITY_LIMITS,
+  ApprovalCheckpointAuthorityError,
+  canonicalizeApprovalAuthorityJson,
+  normalizeRuntimeApprovalEvidenceReferences,
+  decodeRuntimeApprovalCheckpointManifest,
+  createRuntimeApprovalCheckpointManifest,
+  decodeRuntimeApprovalObservation,
+  createRuntimeApprovalObservation,
+  assertRuntimeApprovalObservationMatchesManifest,
+  isRuntimeApprovalObservationExpired,
+  attachRuntimeApprovalAuthenticity,
+  createApprovalAuthorityBindingHash,
+  decodeRuntimeApprovalAuthorityEvidence,
+  createRuntimeApprovalAuthorityEvidence,
+  inspectRuntimeApprovalRepository,
+} from './approvalCheckpointAuthority.js';
+
+// ── Cross-repository approval issuer authenticity (P0) ──
+export type {
+  ApprovalAuthenticityRefusalCode,
+  RuntimeApprovalAuthenticity,
+  RuntimeApprovalTrustedKey,
+  RuntimeApprovalTrustedIssuer,
+  RuntimeApprovalAuthenticityDecision,
+  RuntimeApprovalAuthenticatedObservationView,
+  RuntimeApprovalTrustStore,
+} from './approvalIssuerAuthenticity.js';
+export {
+  APPROVAL_AUTHENTICITY_SCHEME_ED25519,
+  APPROVAL_AUTHENTICITY_SIGNING_DOMAIN,
+  APPROVAL_AUTHENTICITY_LIMITS,
+  RuntimeApprovalAuthenticityConfigurationError,
+  approvalAuthenticitySigningMaterial,
+  normalizeRuntimeApprovalAuthenticity,
+  createRuntimeApprovalTrustStore,
+} from './approvalIssuerAuthenticity.js';
+
+export {
+  createDurableMissionRunLedger,
+  RuntimeMissionRunLedgerError,
+  RUNTIME_MISSION_RUN_LEDGER_SCHEMA_VERSION,
+  RUNTIME_MISSION_RUN_LEDGER_DEFAULT_MAX_EVENT_BYTES,
+  RUNTIME_MISSION_RUN_LEDGER_MAX_EVENTS,
+} from './durableMissionRunLedger.js';
+
+// ── Generic unknown-outcome reconciliation (P0) ──
+export type {
+  RuntimeReconciliationCategory,
+  RuntimeReconciliationDecisionKind,
+  RuntimeReconciliationBindingRef,
+  RuntimeReconciliationClaimRef,
+  RuntimeReconciliationCompletedRef,
+  RuntimeReconciliationCandidate,
+  RuntimeReconciliationEvidence,
+  RuntimeReconciliationActor,
+  RuntimeReconciliationDecision,
+  RuntimeReconciliationErrorCode,
+  RuntimeReconciliationOutcomeKind,
+  RuntimeReconciliationRecord,
+  RuntimeReconciliationOutcome,
+  RuntimeReconciliationValidationIssue,
+  RuntimeMissionReconciler,
+  ClassifyReconciliationInput,
+} from './missionReconciliation.js';
+export {
+  RUNTIME_RECONCILIATION_OBSERVATION_DOMAIN,
+  RUNTIME_RECONCILIATION_RESULT_DOMAIN,
+  RUNTIME_RECONCILIATION_ENVELOPE_DOMAIN,
+  RUNTIME_RECONCILIATION_MAX_TEXT,
+  RUNTIME_RECONCILIATION_MAX_EVIDENCE,
+  RUNTIME_RECONCILIATION_DEFAULT_LIMIT,
+  RUNTIME_RECONCILIATION_MAX_LIMIT,
+  createReconciliationResultDigest,
+  createReconciliationEnvelopeDigest,
+  createReconciliationObservationToken,
+  classifyReconciliationCandidate,
+  validateReconciliationDecision,
+} from './missionReconciliation.js';
+export type {
+  DurableMissionReconcilerOptions,
+  RuntimeMissionReconciliationErrorCode,
+  RuntimeReconciliationBoundary,
+} from './durableMissionReconciliation.js';
+export {
+  createDurableMissionReconciler,
+  RuntimeMissionReconciliationError,
+  RUNTIME_MISSION_RECONCILIATION_SCHEMA_VERSION,
+  RUNTIME_MISSION_RECONCILIATION_DEFAULT_MAX_RECORD_BYTES,
+} from './durableMissionReconciliation.js';
 
 // ── AutoPoster mission adapter + operations port ──
 export type {
@@ -299,3 +470,163 @@ export {
   createEnvelopePayloadHash,
   envelopeToRuntimeMissionRequest,
 } from './missionEnvelope.js';
+
+// ── Executable Real AI Value Contract (P0) ──
+export type {
+  RealAIValueInput,
+  RealAIValueOutput,
+  RealAIValueFactorName,
+  RealAIValueErrorCode,
+} from './realAIValueContract.js';
+export {
+  REAL_AI_VALUE_CALCULATION_VERSION,
+  REAL_AI_VALUE_FACTOR_NAMES,
+  RealAIValueValidationError,
+  calculateCapability,
+  calculateControlledExecution,
+  calculateRealAIValue,
+} from './realAIValueContract.js';
+
+// ── Exact structured output schema for agentic plan nodes (P0) ──
+export type {
+  AgenticStringSchema,
+  AgenticNumberSchema,
+  AgenticBooleanSchema,
+  AgenticEnumSchema,
+  AgenticArraySchema,
+  AgenticObjectSchema,
+  AgenticOutputSchema,
+  AgenticSchemaIssueCode,
+  AgenticSchemaIssue,
+  AgenticSchemaValidation,
+} from './agenticNodeSchema.js';
+export {
+  AGENTIC_SCHEMA_MAX_DEPTH,
+  AGENTIC_SCHEMA_MAX_ISSUES,
+  validateAgenticOutput,
+  canonicalizeAgenticSchema,
+  agenticSchemaToJsonSchema,
+} from './agenticNodeSchema.js';
+
+// ── Bounded agentic plan node execution (P0) ──
+export type {
+  AgenticRiskClass,
+  AgenticVerifiabilityClass,
+  AgenticSideEffectClass,
+  AgenticWorkerKind,
+  AgenticNodeStatus,
+  AgenticNodeIdempotencyOutcome,
+  AgenticNodeErrorCode,
+  AgenticNodeError,
+  AgenticNodeIdentity,
+  AgenticNodeBudget,
+  AgenticNodeEvidencePolicy,
+  AgenticNodeCapabilityBinding,
+  AgenticNodeRequest,
+  AgenticEvidenceKind,
+  AgenticNodeEvidenceDraft,
+  AgenticNodeEvidence,
+  AgenticNodeToolCallRecord,
+  AgenticNodeModelCall,
+  AgenticNodeCost,
+  AgenticNodeResult,
+  AgenticNodeToolInvoker,
+  AgenticNodeWorkerContext,
+  AgenticNodeWorkerOutcome,
+  AgenticNodeWorker,
+  AgenticNodeWorkerRegistry,
+  AgenticNodeWorkerRecord,
+  AgenticNodeClaimOutcome,
+  AgenticNodeRecordStore,
+  ExecuteAgenticNodeOptions,
+} from './agenticNode.js';
+export {
+  AGENTIC_NODE_CONTRACT_VERSION,
+  AGENTIC_NODE_OUTPUT_HASH_DOMAIN,
+  AGENTIC_NODE_EXECUTION_HASH_DOMAIN,
+  AGENTIC_NODE_LIMITS,
+  createAgenticWorkerRegistry,
+  createInMemoryAgenticNodeRecordStore,
+  canonicalizeAgenticJson,
+  createAgenticOutputHash,
+  createAgenticExecutionHash,
+  executeAgenticNode,
+} from './agenticNode.js';
+
+// ── Governed provider-backed model execution (P0) ──
+export type {
+  AgenticProviderCostMode,
+  AgenticProviderPricing,
+  AgenticProviderRetryPolicy,
+  AgenticProviderBinding,
+  AgenticProviderBindingRegistry,
+  AgenticAdmittedContextItem,
+  AgenticGovernedModelRequest,
+  AgenticProviderFailureKind,
+  AgenticProviderFailure,
+  AgenticProviderFallbackDecision,
+  AgenticMonetaryCostSource,
+  AgenticProviderUsageRecord,
+  AgenticGovernedModelOutcome,
+  AgenticProviderDispatch,
+  AgenticProviderRawResult,
+  AgenticProviderAdapter,
+  AgenticProviderUsageStore,
+  GovernedModelInvocationOptions,
+} from './agenticModelProvider.js';
+export {
+  AGENTIC_MODEL_PROVIDER_CONTRACT_VERSION,
+  AGENTIC_MODEL_PROVIDER_LIMITS,
+  createAgenticProviderBindingRegistry,
+  createInMemoryAgenticProviderUsageStore,
+  costEnforcementFor,
+  createProviderCallKey,
+  composeAgenticModelPrompt,
+  resolveProviderCost,
+  collectCitations,
+  invokeGovernedModel,
+} from './agenticModelProvider.js';
+export type {
+  AgenticBillingEvidenceType,
+  AgenticReconciliationVerdict,
+  AgenticProviderReconciliation,
+  AgenticProviderReconciliationRequest,
+  AgenticBillingReconciliationOutcome,
+  AgenticBillingReconciliationSummary,
+  ReconcileRecordedChargesOptions,
+} from './agenticModelProvider.js';
+export {
+  AGENTIC_RECONCILIATION_TOLERANCE_MICROS,
+  AGENTIC_RECONCILIATION_NOT_ATTEMPTED,
+  AGENTIC_RECONCILIATION_INLINE_MAX_ATTEMPTS,
+  AGENTIC_RECONCILIATION_STANDALONE_MAX_ATTEMPTS,
+  AGENTIC_RECONCILIATION_RETRY_BASE_MS,
+  AGENTIC_RECONCILIATION_RETRY_CEILING_MS,
+  reconcileRecordedCharges,
+  currencyToMicros,
+} from './agenticModelProvider.js';
+export type { OpenRouterAdapterOptions } from './adapters/openRouterModelAdapter.js';
+export { OPENROUTER_ADAPTER_ID, createOpenRouterModelAdapter } from './adapters/openRouterModelAdapter.js';
+export type { AgenticModelWorkerOptions } from './agenticModelWorker.js';
+export { createAgenticModelWorker } from './agenticModelWorker.js';
+export type { OllamaAdapterOptions } from './adapters/ollamaModelAdapter.js';
+export { OLLAMA_ADAPTER_ID, createOllamaModelAdapter } from './adapters/ollamaModelAdapter.js';
+export type {
+  SimulatedProviderBehaviour,
+  SimulatedProviderScript,
+} from './adapters/simulatedModelAdapter.js';
+export { SIMULATED_ADAPTER_ID, createSimulatedModelAdapter } from './adapters/simulatedModelAdapter.js';
+
+// ── Mission Real AI Value Observation (P0) ──
+export type {
+  MissionValueObservationAuthority,
+  MissionValueObservationMissionRef,
+  MissionRealAIValueObservation,
+  CreateMissionValueObservationInput,
+} from './missionValueObservation.js';
+export {
+  MISSION_VALUE_OBSERVATION_VERSION,
+  createMissionValueObservation,
+  attachMissionValueObservation,
+} from './missionValueObservation.js';
+
