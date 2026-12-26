@@ -652,8 +652,10 @@ function requireCanonicalRepositoryRoot(
     addIssue(issues, 'APPROVAL_UNSAFE_REPOSITORY_ROOT', field, 'Device namespace paths are not permitted.');
     return false;
   }
-  const windowsAbsolute = win32.isAbsolute(value);
   const nativeAbsolute = isAbsolute(value);
+  // win32.isAbsolute also accepts /tmp/repo. Use native rules for native
+  // roots and keep Windows validation for drive and UNC paths on POSIX.
+  const windowsAbsolute = win32.isAbsolute(value) && (process.platform === 'win32' || !nativeAbsolute);
   if (!windowsAbsolute && !nativeAbsolute) {
     addIssue(issues, 'APPROVAL_INVALID_PATH', field, 'Repository root must be absolute.');
     return false;
